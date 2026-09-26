@@ -585,7 +585,13 @@ export class Connector {
   // Also clear up any local proxy servers and socket connections.
   close(): void {
     for (const instance of this.instances.values()) {
-      instance.promise.then(inst => inst.close());
+      // Instances whose initial refresh failed stay cached here, so this
+      // promise can already be rejected. The caller has seen that error
+      // through getOptions, so closing must not re-raise it.
+      instance.promise.then(
+        inst => inst.close(),
+        () => undefined
+      );
     }
     for (const server of this.localProxies) {
       server.close();
