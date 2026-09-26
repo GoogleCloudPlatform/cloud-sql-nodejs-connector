@@ -1296,3 +1296,43 @@ t.test('Connector handles ResourceExhausted cooldown and reset', async t => {
 
   connector.close();
 });
+
+t.test('Connector.close after a failed initial refresh', async t => {
+  // mock the sql admin fetcher so that the instance refresh always fails
+  const {Connector} = t.mockRequire('../src/connector', {
+    '../src/sqladmin-fetcher': {
+      SQLAdminFetcher: class {
+        getInstanceMetadata() {
+          return Promise.reject(new Error('instance is not running'));
+        }
+        getEphemeralCertificate() {
+          return Promise.reject(new Error('instance is not running'));
+        }
+      },
+    },
+  });
+
+  const rejections: unknown[] = [];
+  const onUnhandled = (reason: unknown) => rejections.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.teardown(() => process.off('unhandledRejection', onUnhandled));
+
+  const connector = new Connector();
+  await t.rejects(
+    connector.getOptions({
+      ipType: 'PUBLIC',
+      instanceConnectionName: 'my-project:us-east1:my-instance',
+    }),
+    'should reject when the initial refresh fails'
+  );
+
+  connector.close();
+
+  await new Promise(resolve => setTimeout(resolve, 50));
+
+  t.equal(
+    rejections.length,
+    0,
+    'should not raise an unhandled rejection when closing'
+  );
+});
