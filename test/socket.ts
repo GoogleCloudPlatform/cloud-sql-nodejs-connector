@@ -235,12 +235,11 @@ function runCertificateNameTest(t, tc) {
   } as tls.PeerCertificate;
 
   const instanceInfo = parseInstanceConnectionName(tc.icn);
-  instanceInfo.domainName = tc.san;
 
   const err = validateCertificate(
     instanceInfo,
-    tc.san,
-    tc.serverName
+    tc.serverName || '',
+    tc.serverName || ''
   )(tc.serverName, cert);
 
   if (tc.valid) {
@@ -251,3 +250,319 @@ function runCertificateNameTest(t, tc) {
     }
   }
 }
+
+t.test('validateCertificate domainName metadata authorization', async t => {
+  const tcs = [
+    {
+      desc: 'authorized domainName in instanceDnsNames succeeds (GOOGLE_MANAGED_CAS_CA)',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'abcde.12345.us-central1.sql.goog.',
+      valid: true,
+    },
+    {
+      desc: 'authorized domainName with trailing dot and different case succeeds',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'WRITE.12345.US-CENTRAL1.SQL-PSC.GOOG.',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: [
+        'abcde.12345.us-central1.sql.goog',
+        'write.12345.us-central1.sql-psc.goog',
+      ],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'write.12345.us-central1.sql-psc.goog.',
+      valid: true,
+    },
+    {
+      desc: 'authorized custom SAN domainName succeeds when instanceDnsName is empty (CUSTOMER_MANAGED_CAS_CA)',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'db.example-customer.com',
+      instanceDnsName: '',
+      instanceDnsNames: ['db.example-customer.com'],
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+      san: 'db.example-customer.com',
+      valid: true,
+    },
+    {
+      desc: 'unauthorized domainName rejected on GOOGLE_MANAGED_CAS_CA even if peer cert SAN matches (shared CA attack)',
+      icn: 'myProject:myRegion:victimInstance',
+      domainName: 'attacker.12345.us-central1.sql.goog',
+      instanceDnsName: 'victim.12345.us-central1.sql.goog',
+      instanceDnsNames: ['victim.12345.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'attacker.12345.us-central1.sql.goog',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'unauthorized domainName rejected on CUSTOMER_MANAGED_CAS_CA even if peer cert SAN matches (shared BYOCA attack)',
+      icn: 'myProject:myRegion:victimInstance',
+      domainName: 'attacker.example-customer.com',
+      instanceDnsName: 'victim.12345.us-central1.sql.goog',
+      instanceDnsNames: [
+        'victim.12345.us-central1.sql.goog',
+        'victim.example-customer.com',
+      ],
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+      san: 'attacker.example-customer.com',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'unauthorized domainName rejected on CAS even if cert has matching CN (fail closed)',
+      icn: 'myProject:myRegion:victimInstance',
+      domainName: 'unlisted.example-customer.com',
+      instanceDnsName: 'victim.12345.us-central1.sql.goog',
+      instanceDnsNames: ['victim.12345.us-central1.sql.goog'],
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+      san: 'unlisted.example-customer.com',
+      cn: 'myProject:victimInstance',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'unauthorized domainName rejected on unknown future CAS mode',
+      icn: 'myProject:myRegion:victimInstance',
+      domainName: 'unlisted.example.com',
+      instanceDnsName: 'victim.12345.us-central1.sql.goog',
+      instanceDnsNames: ['victim.12345.us-central1.sql.goog'],
+      serverCaMode: 'FUTURE_SHARED_CA_MODE',
+      san: 'unlisted.example.com',
+      cn: 'myProject:victimInstance',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'double-dot domainName rejected on CAS',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'abcde.12345.us-central1.sql.goog..',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'abcde.12345.us-central1.sql.goog.',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'root dot domainName rejected on CAS',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: '.',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'abcde.12345.us-central1.sql.goog.',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'unauthorized domainName falls back to CN on GOOGLE_MANAGED_INTERNAL_CA when CN matches',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'custom-txt.example.com',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      san: 'abcde.12345.us-central1.sql.goog',
+      cn: 'myProject:myInstance',
+      valid: true,
+    },
+    {
+      desc: 'unauthorized domainName on GOOGLE_MANAGED_INTERNAL_CA ignores matching SAN if CN does not match',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'custom-txt.example.com',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      san: 'custom-txt.example.com',
+      cn: 'otherProject:otherInstance',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'unauthorized domainName falls back to CN on CA_MODE_UNSPECIFIED when CN matches',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'custom-txt.example.com',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverCaMode: 'CA_MODE_UNSPECIFIED',
+      san: 'abcde.12345.us-central1.sql.goog',
+      cn: 'myProject:myInstance',
+      valid: true,
+    },
+    {
+      desc: 'authorized domainName falls back to instanceDnsName when instanceDnsNames omitted',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: undefined,
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'abcde.12345.us-central1.sql.goog',
+      valid: true,
+    },
+    // TODO: Temporary SQL Server Enterprise Plus globalPrimaryDnsName exception cases.
+    {
+      desc: 'SQL Server temporary exception allows globalPrimaryDnsName with empty dnsNames under CAS',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: true,
+    },
+    {
+      desc: 'SQL Server temporary exception allows autopush globalPrimaryDnsName case-insensitively with trailing dot',
+      icn: 'myProject:myRegion:myInstance',
+      domainName:
+        'PRIMARY.123456789.3DSAHUFQB8JG4.GLOBAL.SQL-PSA-AUTOPUSH.GOOG.',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa-autopush.goog.',
+      valid: true,
+    },
+    {
+      desc: 'SQL Server temporary exception still rejects mismatched server cert SAN',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.999999999.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: false,
+      expectedCode: 'ERR_TLS_CERT_ALTNAME_INVALID',
+    },
+    {
+      desc: 'SQL Server custom domain not in metadata still rejected under CAS',
+      icn: 'myProject:myRegion:victimInstance',
+      domainName: 'db.example-customer.com',
+      instanceDnsName: 'victim.12345.us-central1.sql.goog',
+      instanceDnsNames: ['victim.12345.us-central1.sql.goog'],
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'db.example-customer.com',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'Postgres does not get SQL Server globalPrimaryDnsName exception',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'POSTGRES_15',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'MySQL does not get SQL Server globalPrimaryDnsName exception',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'MYSQL_8_0',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'SQL Server subdomain spoof of globalPrimaryDnsName rejected under CAS',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    // CNAME DNS poisoning defenses for Google-managed Cloud SQL domains.
+    {
+      desc: 'unauthorized Google-managed write endpoint rejected on GOOGLE_MANAGED_INTERNAL_CA despite matching CN (CNAME poisoning)',
+      icn: 'attackerProject:myRegion:rogueInstance',
+      domainName: 'write.victim-cluster.global.sql-psc.goog',
+      instanceDnsName: 'rogue.99999.us-central1.sql.goog',
+      instanceDnsNames: ['rogue.99999.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      san: 'rogue.99999.us-central1.sql.goog',
+      cn: 'attackerProject:rogueInstance',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'unauthorized Google-managed regional DNS rejected on CA_MODE_UNSPECIFIED despite matching CN',
+      icn: 'attackerProject:myRegion:rogueInstance',
+      domainName: 'victim.12345.us-central1.sql-psa.goog.',
+      instanceDnsName: 'rogue.99999.us-central1.sql.goog',
+      instanceDnsNames: ['rogue.99999.us-central1.sql.goog'],
+      serverCaMode: 'CA_MODE_UNSPECIFIED',
+      san: 'rogue.99999.us-central1.sql.goog',
+      cn: 'attackerProject:rogueInstance',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'authorized Google-managed PSA DNS on GOOGLE_MANAGED_INTERNAL_CA still falls back to CN when cert lacks SAN',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'abcde.12345.us-central1.sql-psa.goog',
+      instanceDnsName: 'abcde.12345.us-central1.sql-psa.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql-psa.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      cn: 'myProject:myInstance',
+      valid: true,
+    },
+    {
+      desc: 'SQL Server temporary exception under GOOGLE_MANAGED_INTERNAL_CA rejects CN fallback when cert lacks SAN',
+      icn: 'attackerProject:myRegion:rogueSqlServer',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      cn: 'attackerProject:rogueSqlServer',
+      valid: false,
+      expectedCode: 'ERR_TLS_CERT_ALTNAME_INVALID',
+    },
+  ];
+
+  await Promise.all(
+    tcs.map(tc =>
+      t.test(tc.desc, async t => {
+        const cert = {
+          subject: tc.cn ? {CN: tc.cn} : undefined,
+          subjectaltname: tc.san ? 'DNS:' + tc.san : undefined,
+        } as tls.PeerCertificate;
+
+        const instanceInfo = parseInstanceConnectionName(tc.icn);
+        instanceInfo.domainName = tc.domainName;
+
+        const err = validateCertificate(
+          instanceInfo,
+          tc.instanceDnsName,
+          tc.domainName,
+          tc.instanceDnsNames,
+          tc.serverCaMode,
+          tc.databaseVersion
+        )(tc.domainName, cert);
+
+        if (tc.valid) {
+          t.equal(err, undefined, 'want no error');
+        } else {
+          t.ok(err, 'want error');
+          if (tc.expectedCode) {
+            t.match(err, {code: tc.expectedCode});
+          }
+        }
+      })
+    )
+  );
+});

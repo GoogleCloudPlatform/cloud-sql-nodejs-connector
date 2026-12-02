@@ -18,6 +18,17 @@ import {SslCert} from './ssl-cert';
 import {CloudSQLConnectorError} from './errors';
 
 const DEFAULT_KEEP_ALIVE_DELAY_MS = 30 * 1000;
+const GOOGLE_MANAGED_INTERNAL_CA = 'GOOGLE_MANAGED_INTERNAL_CA';
+const CA_MODE_UNSPECIFIED = 'CA_MODE_UNSPECIFIED';
+// TODO: Remove this temporary pattern once ConnectSettings.dnsNames
+// includes SQL Server Enterprise Plus globalPrimaryDnsName in production.
+const SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN =
+  /^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.global\.sql-psa(?:-autopush)?\.goog$/;
+// Matches Google-managed Cloud SQL DNS suffixes across prod and staging
+// environments (e.g., *.sql.goog, *.sql-psc.goog, *.global.sql-psc.goog,
+// *.sql-psa.goog, *.global.sql-psa.goog, *.sql-psa-autopush.goog).
+const GOOGLE_MANAGED_CLOUD_SQL_DNS_PATTERN =
+  /^[^.\s]+(?:\.[^.\s]+)*\.sql(?:-[a-z0-9-]+)?\.goog$/;
 
 export interface SocketOptions {
   ephemeralCert: SslCert;
@@ -26,8 +37,91 @@ export interface SocketOptions {
   instanceInfo: InstanceConnectionInfo;
   privateKey: string;
   serverCaCert: SslCert;
+  serverCaMode?: string;
   instanceDnsName: string;
+  instanceDnsNames?: string[];
   serverName: string;
+  databaseVersion?: string;
+}
+
+function isCasManagedCertificate(serverCaMode?: string): boolean {
+  return (
+    Boolean(serverCaMode) &&
+    serverCaMode !== GOOGLE_MANAGED_INTERNAL_CA &&
+    serverCaMode !== CA_MODE_UNSPECIFIED
+  );
+}
+
+function stripTrailingDot(name: string): string {
+  if (name.endsWith('.')) {
+    return name.slice(0, -1);
+  }
+  return name;
+}
+
+/**
+ * Reports whether name is under a Google-managed Cloud SQL DNS suffix
+ * (e.g. *.sql.goog, *.sql-psc.goog, *.sql-psa.goog).
+ */
+export function isGoogleManagedCloudSqlDomain(name: string): boolean {
+  const normalized = stripTrailingDot(name).toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+  return GOOGLE_MANAGED_CLOUD_SQL_DNS_PATTERN.test(normalized);
+}
+
+export function isAuthorizedDomainName(
+  domainName: string,
+  instanceDnsNames?: string[],
+  instanceDnsName?: string
+): boolean {
+  const normalizedDomain = stripTrailingDot(domainName).toLowerCase();
+  if (!normalizedDomain) {
+    return false;
+  }
+
+  let allowedNames: string[] = [];
+  if (instanceDnsNames && instanceDnsNames.length > 0) {
+    allowedNames = instanceDnsNames;
+  } else if (instanceDnsName) {
+    allowedNames = [instanceDnsName];
+  }
+
+  for (const allowed of allowedNames) {
+    if (!allowed) {
+      continue;
+    }
+    const normalizedAllowed = stripTrailingDot(allowed).toLowerCase();
+    if (normalizedAllowed && normalizedAllowed === normalizedDomain) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Temporary exception allowing SQL Server Enterprise Plus PSA globalPrimaryDnsName
+ * write endpoints before ConnectSettings.dnsNames includes them in production.
+ *
+ * TODO: Remove this temporary exception once ConnectSettings.dnsNames includes
+ * globalPrimaryDnsName in production.
+ */
+function isTemporarySqlServerGlobalPrimaryException(
+  domainName: string,
+  databaseVersion?: string
+): boolean {
+  if (
+    !databaseVersion ||
+    !databaseVersion.toUpperCase().startsWith('SQLSERVER')
+  ) {
+    return false;
+  }
+  const normalizedDomain = stripTrailingDot(domainName).toLowerCase();
+  if (!normalizedDomain) {
+    return false;
+  }
+  return SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN.test(normalizedDomain);
 }
 
 /**
@@ -37,8 +131,10 @@ export interface SocketOptions {
  *
  *
  * @param instanceInfo the instance connection name
- * @param instanceDnsName the instance's DNS name according to instance metadata
- * @param serverName the dns name from the connector configuration.
+ * @param instanceDnsName the instance's primary DNS name according to instance metadata
+ * @param serverName the dns name from the connector configuration or instance metadata
+ * @param instanceDnsNames all authoritative DNS names from instance metadata
+ * @param serverCaMode the instance's server CA mode from instance metadata
  *
  * This is run AFTER the NodeJS TLS library has validated the CA for the
  * server certificate.
@@ -48,29 +144,31 @@ export interface SocketOptions {
  * <ol>
  *   <li>Verify the server cert CA, using the CA certs from the instance metadata. Reject the
  *       certificate if the CA is invalid.
- *   <li>Check that the server cert contains a SubjectAlternativeName matching the DNS name in the
- *       connector configuration OR the DNS Name from the instance metadata
- *   <li>If the SubjectAlternativeName does not match, and if the server cert Subject.CN field is
- *       not empty, check that the Subject.CN field contains the instance name. Reject the
- *       certificate if both the #2 SAN check and #3 CN checks fail.
+ *   <li>If the connector was configured with a domain name, verify that the domain name appears
+ *       in the resolved target instance's authoritative metadata DNS names (from dnsNames,
+ *       legacy dnsName, or customSubjectAlternativeNames).
+ *       <ul>
+ *         <li>If authorized, check that the server cert contains a SubjectAlternativeName matching
+ *             the configured domain name (falling back to Subject.CN if not yet rotated).
+ *         <li>If not authorized on a CAS-managed instance, or if the configured domain name
+ *             is a Google-managed Cloud SQL domain (*.sql*.goog), reject the certificate
+ *             immediately regardless of serverCaMode.
+ *         <li>If not authorized on a legacy GOOGLE_MANAGED_INTERNAL_CA instance (per-instance CA)
+ *             for a customer-managed custom domain, skip SAN matching and fall back strictly
+ *             to checking Subject.CN.
+ *       </ul>
+ *   <li>Otherwise, if the instance metadata contains a DNS name, check that the server cert
+ *       contains a SubjectAlternativeName matching that DNS name, falling back to Subject.CN
+ *       if Subject.CN is present and matches the instance connection name.
  * </ol>
- *
- * <p>To summarize the deviations from standard TLS hostname verification:
- *
- * <p>Historically, Cloud SQL creates server certificates with the instance name in the Subject.CN
- * field in the format "my-project:my-instance". The connector is expected to check that the
- * instance name that the connector was configured to dial matches the server certificate Subject.CN
- * field. Thus, the Subject.CN field for most Cloud SQL instances does not contain a well-formed DNS
- * Name. This breaks standard TLS hostname verification.
- *
- * <p>Also, there are times when the instance metadata reports that an instance has a DNS name, but
- * that DNS name does not yet appear in the SAN records of the server certificate. The client should
- * fall back to validating the hostname using the instance name in the Subject.CN field.
  */
 export function validateCertificate(
   instanceInfo: InstanceConnectionInfo,
   instanceDnsName: string,
-  serverName: string
+  serverName: string,
+  instanceDnsNames?: string[],
+  serverCaMode?: string,
+  databaseVersion?: string
 ) {
   return (hostname: string, cert: tls.PeerCertificate): Error | undefined => {
     if (!cert) {
@@ -80,15 +178,76 @@ export function validateCertificate(
       });
     }
 
-    if (!instanceDnsName) {
-      return checkCn(instanceInfo, cert);
-    } else {
-      const err = tls.checkServerIdentity(serverName, cert);
+    if (instanceInfo.domainName) {
+      const authorized = isAuthorizedDomainName(
+        instanceInfo.domainName,
+        instanceDnsNames,
+        instanceDnsName
+      );
+      const tempSqlServerException =
+        !authorized &&
+        isTemporarySqlServerGlobalPrimaryException(
+          instanceInfo.domainName,
+          databaseVersion
+        );
+      if (!authorized && !tempSqlServerException) {
+        if (
+          isCasManagedCertificate(serverCaMode) ||
+          isGoogleManagedCloudSqlDomain(instanceInfo.domainName)
+        ) {
+          const icn =
+            `${instanceInfo.projectId}:${instanceInfo.regionId}:` +
+            `${instanceInfo.instanceId}`;
+          return new CloudSQLConnectorError({
+            message:
+              `Configured domain name ${instanceInfo.domainName} is not ` +
+              `listed in the instance metadata for ${icn}`,
+            code: 'EBADSQLADMINVERIFYCERT',
+          });
+        }
+        return checkCn(instanceInfo, cert);
+      }
+
+      const expectedDomain = stripTrailingDot(instanceInfo.domainName);
+      const err = tls.checkServerIdentity(expectedDomain, cert);
       if (err) {
+        // The temporary SQL Server globalPrimaryDnsName exception bypasses the
+        // Admin API dnsNames list, so it must require a strict SAN match and
+        // never fall back to Subject.CN (which could be satisfied by a rogue
+        // GOOGLE_MANAGED_INTERNAL_CA SQL Server instance after CNAME poisoning).
+        if (tempSqlServerException) {
+          return err;
+        }
         const cnErr = checkCn(instanceInfo, cert);
         if (cnErr) {
           return err;
         }
+      }
+      return undefined;
+    }
+
+    if (
+      !instanceDnsName &&
+      (!instanceDnsNames || instanceDnsNames.length === 0)
+    ) {
+      return checkCn(instanceInfo, cert);
+    }
+
+    const expectedName = stripTrailingDot(
+      serverName ||
+        instanceDnsName ||
+        (instanceDnsNames && instanceDnsNames[0]) ||
+        ''
+    );
+    if (!expectedName) {
+      return checkCn(instanceInfo, cert);
+    }
+
+    const err = tls.checkServerIdentity(expectedName, cert);
+    if (err) {
+      const cnErr = checkCn(instanceInfo, cert);
+      if (cnErr) {
+        return err;
       }
     }
 
@@ -124,8 +283,11 @@ export function getSocket(
     instanceInfo,
     privateKey,
     serverCaCert,
+    serverCaMode,
     instanceDnsName,
+    instanceDnsNames,
     serverName,
+    databaseVersion,
   }: SocketOptions,
   onSecureConnect?: () => void
 ): tls.TLSSocket {
@@ -139,11 +301,14 @@ export function getSocket(
       minVersion: 'TLSv1.3',
     }),
     // This checks the provided serverName against the server certificate. It
-    // is called after the TLS CA chain of is validated.
+    // is called after the TLS CA chain is validated.
     checkServerIdentity: validateCertificate(
       instanceInfo,
       instanceDnsName,
-      serverName
+      serverName,
+      instanceDnsNames,
+      serverCaMode,
+      databaseVersion
     ),
   };
   const tlsSocket = tls.connect(socketOpts, onSecureConnect);

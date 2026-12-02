@@ -108,8 +108,12 @@ export async function resolveInstanceName(
   }
 }
 
+// Anchored and restricted to valid GCP project/region/instance identifier
+// characters (supporting legacy domain-scoped project IDs like
+// "google.com:PROJECT") to prevent URL path/query/fragment injection from
+// untrusted DNS TXT records.
 const connectionNameRegex =
-  /^(?<projectId>[^:]+(:[^:]+)?):(?<regionId>[^:]+):(?<instanceId>[^:]+)$/;
+  /^(?<projectId>(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*:)?[a-zA-Z0-9_-]+):(?<regionId>[a-zA-Z0-9_-]+):(?<instanceId>[a-zA-Z0-9_-]+)$/;
 
 // The domain name pattern in accordance with RFC 1035, RFC 1123 and RFC 2181.
 // From Go Connector:

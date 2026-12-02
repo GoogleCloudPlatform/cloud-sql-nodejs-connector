@@ -71,6 +71,26 @@ t.test('parseInstanceConnectionname', async t => {
     'should throw type error if an extra item is provided'
   );
 
+  for (const malicious of [
+    'my-project:region-1:victim/restart#',
+    'my-project:region-1:../../other/instances/victim',
+    'my-project/evil:region-1:my-instance',
+    '..:my-project:region-1:my-instance',
+    'my-project:region-1:my-instance?foo=bar',
+    'prefix my-project:region-1:my-instance suffix',
+  ]) {
+    t.throws(
+      () => parseInstanceConnectionName(malicious),
+      {code: 'EBADCONNECTIONNAME'},
+      `should reject path/fragment injection in connection name: ${malicious}`
+    );
+    t.equal(
+      isInstanceConnectionName(malicious),
+      false,
+      `isInstanceConnectionName should reject: ${malicious}`
+    );
+  }
+
   t.same(
     parseInstanceConnectionName('my-project:region-1:my-instance'),
     {

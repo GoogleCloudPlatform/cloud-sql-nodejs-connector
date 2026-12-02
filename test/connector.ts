@@ -1612,3 +1612,124 @@ t.test(
     }
   }
 );
+
+t.test(
+  'Connector getOptions with SQL_DATA enforces domain authorization',
+  async t => {
+    setupCredentials(t);
+
+    t.test('authorized domain succeeds and caches metadata', async t => {
+      let metadataCalls = 0;
+      let tunnelStarts = 0;
+      const {Connector} = t.mockRequire('../src/connector', {
+        '../src/parse-instance-connection-name': {
+          resolveInstanceName: async () => ({
+            projectId: 'my-project',
+            regionId: 'us-east1',
+            instanceId: 'my-instance',
+            domainName: 'write.cluster.global.sql-psc.goog',
+          }),
+        },
+        '../src/sqladmin-fetcher': {
+          SQLAdminFetcher: class {
+            getInstanceMetadata() {
+              metadataCalls++;
+              return Promise.resolve({
+                ipAddresses: {},
+                serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+                dnsName: 'write.cluster.global.sql-psc.goog',
+                dnsNames: ['write.cluster.global.sql-psc.goog'],
+              });
+            }
+          },
+        },
+        '../src/sql-data-client': {
+          SqlDataClient: class {
+            start() {
+              tunnelStarts++;
+              return Promise.resolve(54321);
+            }
+            close() {
+              return Promise.resolve();
+            }
+          },
+        },
+      });
+
+      const connector = new Connector();
+      await connector.getOptions({
+        ipType: IpAddressTypes.SQL_DATA,
+        instanceConnectionName: 'write.cluster.global.sql-psc.goog',
+      });
+      await connector.getOptions({
+        ipType: IpAddressTypes.SQL_DATA,
+        instanceConnectionName: 'write.cluster.global.sql-psc.goog',
+      });
+
+      t.equal(metadataCalls, 1, 'should cache authorized domain metadata');
+      t.equal(tunnelStarts, 2, 'should allow authorized SQL_DATA connections');
+      connector.close();
+    });
+
+    t.test(
+      'unauthorized domain is rejected before starting SqlDataClient',
+      async t => {
+        let tunnelStarts = 0;
+        const {Connector} = t.mockRequire('../src/connector', {
+          '../src/parse-instance-connection-name': {
+            resolveInstanceName: async () => ({
+              projectId: 'attacker-proj',
+              regionId: 'us-east1',
+              instanceId: 'rogue-inst',
+              domainName: 'write.victim.global.sql-psc.goog',
+            }),
+          },
+          '../src/sqladmin-fetcher': {
+            SQLAdminFetcher: class {
+              getInstanceMetadata() {
+                return Promise.resolve({
+                  ipAddresses: {},
+                  serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+                  dnsName: 'rogue.12345.us-east1.sql-psc.goog',
+                  dnsNames: ['rogue.12345.us-east1.sql-psc.goog'],
+                });
+              }
+            },
+          },
+          '../src/sql-data-client': {
+            SqlDataClient: class {
+              start() {
+                tunnelStarts++;
+                return Promise.resolve(54321);
+              }
+              close() {
+                return Promise.resolve();
+              }
+            },
+          },
+        });
+
+        const connector = new Connector();
+        await t.rejects(
+          async () => {
+            await connector.getOptions({
+              ipType: IpAddressTypes.SQL_DATA,
+              instanceConnectionName: 'write.victim.global.sql-psc.goog',
+            });
+          },
+          {
+            name: 'CloudSQLConnectorError',
+            code: 'EBADSQLADMINVERIFYCERT',
+          },
+          'should reject unauthorized domain before opening SQL_DATA tunnel'
+        );
+        t.equal(
+          tunnelStarts,
+          0,
+          'should never start SqlDataClient for unauthorized domain'
+        );
+        connector.close();
+      }
+    );
+  }
+);

@@ -201,7 +201,7 @@ t.test(
       await client.connect();
       t.fail('Should throw exception');
     } catch (e) {
-      t.same(e.code, 'ERR_TLS_CERT_ALTNAME_INVALID');
+      t.same(e.code, 'EBADSQLADMINVERIFYCERT');
     } finally {
       t.end();
     }
