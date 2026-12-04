@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import {EventEmitter} from 'node:events';
+import {Socket} from 'node:net';
 import t from 'tap';
 import {Connector, cooldownBackoff} from '../src/connector';
 import {setupCredentials} from './fixtures/setup-credentials';
@@ -904,6 +905,47 @@ t.test(
 );
 
 t.test(
+  'Connector getOptions with SQL_DATA streams through SqlDataClient.connect',
+  async t => {
+    setupCredentials(t);
+    const tunnelSocket = new Socket();
+    const {Connector} = t.mockRequire('../src/connector', {
+      '../src/sqladmin-fetcher': {
+        SQLAdminFetcher: class {},
+      },
+      '../src/sql-data-client': {
+        SqlDataClient: class {
+          start() {
+            return Promise.resolve(54321);
+          }
+          connect() {
+            return tunnelSocket;
+          }
+          close() {
+            return Promise.resolve();
+          }
+        },
+      },
+    });
+
+    const connector = new Connector();
+    const opts = await connector.getOptions({
+      ipType: IpAddressTypes.SQL_DATA,
+      instanceConnectionName: 'my-project:us-east1:my-instance',
+    });
+    const socket = opts.stream();
+    t.equal(
+      socket,
+      tunnelSocket,
+      'should return the authenticated socket from SqlDataClient.connect'
+    );
+
+    socket.destroy();
+    connector.close();
+  }
+);
+
+t.test(
   'Connector getOptions fallback selects private IP when public is not available',
   async t => {
     setupCredentials(t);
@@ -1205,6 +1247,9 @@ t.test('Connector handles ResourceExhausted cooldown and reset', async t => {
         }
         start() {
           return Promise.resolve(54321);
+        }
+        connect() {
+          return new Socket();
         }
         close() {
           return Promise.resolve();
