@@ -452,7 +452,7 @@ export class Connector {
       this.sqlDataTunnels.set(connectionName, tunnel);
     }
 
-    const tunnelPort = await tunnel.start();
+    await tunnel.start();
 
     return {
       stream: () => {
@@ -475,8 +475,7 @@ export class Connector {
           });
         }
 
-        const socket = new Socket();
-        socket.connect(tunnelPort, '127.0.0.1');
+        const socket = tunnel.connect();
         socket.setKeepAlive(true, 30 * 1000);
 
         if (opts.domainName) {

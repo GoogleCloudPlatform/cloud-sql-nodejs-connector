@@ -13,10 +13,18 @@
 // limitations under the License.
 
 import * as net from 'node:net';
+import {randomBytes, timingSafeEqual} from 'node:crypto';
 import * as grpc from '@grpc/grpc-js';
 import {AuthClient, GoogleAuth} from 'google-auth-library';
 import {v1beta4, protos} from '@google-cloud/sql';
 import {CloudSQLConnectorError} from './errors';
+
+// Each socket created by SqlDataClient.connect() first sends a single-use
+// random token of this length. The local listener only proxies sockets that
+// present a token it issued, so other local processes that find the port
+// cannot open SQL Data streams or affect the connection state.
+const AUTH_TOKEN_LENGTH = 32;
+const DEFAULT_MAX_PENDING_AUTH_SOCKETS = 256;
 
 export interface SqlDataClientOptions {
   instanceConnectionName: string;
@@ -31,6 +39,11 @@ export interface SqlDataClientOptions {
   onUnsupported?: () => void;
   onResourceExhausted?: (err: Error) => void;
   onSuccess?: () => void;
+  // How long an accepted local socket has to send its token. Defaults to 5s.
+  authTimeoutMs?: number;
+  // Maximum accepted sockets awaiting authentication at once. When reached,
+  // the oldest pending socket is closed. Defaults to 256.
+  maxPendingAuthSockets?: number;
 }
 
 export class SqlDataClient {
@@ -53,6 +66,10 @@ export class SqlDataClient {
   private server?: net.Server;
   private client?: v1beta4.SqlDataServiceClient;
   private port?: number;
+  private readonly authTokens = new Set<Buffer>();
+  private readonly pendingAuthSockets = new Set<net.Socket>();
+  private readonly authTimeoutMs: number;
+  private readonly maxPendingAuthSockets: number;
 
   constructor(opts: SqlDataClientOptions) {
     this.instanceConnectionName = opts.instanceConnectionName;
@@ -72,6 +89,9 @@ export class SqlDataClient {
     this.onUnsupported = opts.onUnsupported;
     this.onResourceExhausted = opts.onResourceExhausted;
     this.onSuccess = opts.onSuccess;
+    this.authTimeoutMs = opts.authTimeoutMs ?? 5 * 1000; // 5 seconds
+    this.maxPendingAuthSockets =
+      opts.maxPendingAuthSockets ?? DEFAULT_MAX_PENDING_AUTH_SOCKETS;
 
     const parts = this.instanceConnectionName.split(':');
     if (parts.length !== 3) {
@@ -129,13 +149,7 @@ export class SqlDataClient {
       throw err;
     }
     return new Promise((resolvePromise, rejectPromise) => {
-      this.server = net.createServer(async socket => {
-        try {
-          await this.handleConnection(socket);
-        } catch (err: unknown) {
-          socket.destroy(err as Error);
-        }
-      });
+      this.server = net.createServer(socket => this.authenticate(socket));
 
       this.server.on('error', err => {
         rejectPromise(err);
@@ -149,7 +163,109 @@ export class SqlDataClient {
     });
   }
 
+  // connect returns a socket connected to the local listener that first sends
+  // a single-use token. The listener only proxies sockets created this way.
+  // Throws ESQLDATANOTSTARTED if the listener has not been started or has been
+  // closed.
+  connect(): net.Socket {
+    if (this.port === undefined) {
+      throw new CloudSQLConnectorError({
+        message: 'SqlDataClient local listener is not running',
+        code: 'ESQLDATANOTSTARTED',
+      });
+    }
+    const socket = net.connect(this.port, '127.0.0.1');
+    const token = randomBytes(AUTH_TOKEN_LENGTH);
+    this.authTokens.add(token);
+    socket.once('close', () => {
+      if (this.authTokens.delete(token) && this.authTokens.size === 0) {
+        this.destroyPendingAuthSockets();
+      }
+    });
+    socket.write(token);
+    return socket;
+  }
+
+  // authenticate proxies an accepted socket only after it sends a token
+  // issued by connect(). When no token is pending, accepted sockets are
+  // closed immediately. Pending sockets are bounded by maxPendingAuthSockets
+  // (evicting the oldest) and cleared once the last issued token is consumed
+  // or discarded. Sockets that send an invalid token, or do not finish within
+  // authTimeoutMs, are closed without opening a stream or calling callbacks.
+  private authenticate(socket: net.Socket): void {
+    // Node destroys the socket on error. Without a listener, an error from an
+    // unauthenticated peer would be thrown as an unhandled 'error' event.
+    socket.on('error', () => {});
+    if (this.authTokens.size === 0) {
+      socket.destroy();
+      return;
+    }
+    if (this.pendingAuthSockets.size >= this.maxPendingAuthSockets) {
+      const oldest = this.pendingAuthSockets.values().next().value;
+      if (oldest) {
+        this.pendingAuthSockets.delete(oldest);
+        oldest.destroy();
+      }
+    }
+    this.activeSockets.add(socket);
+    this.pendingAuthSockets.add(socket);
+    const timer = setTimeout(() => socket.destroy(), this.authTimeoutMs);
+    socket.once('close', () => {
+      clearTimeout(timer);
+      this.pendingAuthSockets.delete(socket);
+      this.activeSockets.delete(socket);
+    });
+
+    let received = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk]);
+      if (received.length < AUTH_TOKEN_LENGTH) {
+        return;
+      }
+      clearTimeout(timer);
+      socket.pause();
+      socket.removeListener('data', onData);
+      this.pendingAuthSockets.delete(socket);
+      if (!this.consumeToken(received.subarray(0, AUTH_TOKEN_LENGTH))) {
+        socket.destroy();
+        return;
+      }
+      if (this.authTokens.size === 0) {
+        this.destroyPendingAuthSockets();
+      }
+      // Bytes after the token belong to the database protocol.
+      if (received.length > AUTH_TOKEN_LENGTH) {
+        socket.unshift(received.subarray(AUTH_TOKEN_LENGTH));
+      }
+      this.handleConnection(socket).catch(err => socket.destroy(err));
+      socket.resume();
+    };
+    socket.on('data', onData);
+  }
+
+  private destroyPendingAuthSockets(): void {
+    for (const socket of this.pendingAuthSockets) {
+      socket.destroy();
+    }
+    this.pendingAuthSockets.clear();
+  }
+
+  // consumeToken reports whether token was issued by connect() and not used
+  // yet, and if so marks it as used.
+  private consumeToken(token: Buffer): boolean {
+    for (const issued of this.authTokens) {
+      if (timingSafeEqual(issued, token)) {
+        this.authTokens.delete(issued);
+        return true;
+      }
+    }
+    return false;
+  }
+
   async close(): Promise<void> {
+    this.port = undefined;
+    this.authTokens.clear();
+    this.pendingAuthSockets.clear();
     for (const socket of this.activeSockets) {
       socket.destroy();
     }
@@ -164,8 +280,10 @@ export class SqlDataClient {
       this.client = undefined;
     }
     if (this.server) {
+      const server = this.server;
+      this.server = undefined;
       return new Promise(resolvePromise => {
-        this.server?.close(() => {
+        server.close(() => {
           resolvePromise();
         });
       });
@@ -173,11 +291,6 @@ export class SqlDataClient {
   }
 
   private async handleConnection(socket: net.Socket): Promise<void> {
-    this.activeSockets.add(socket);
-    socket.once('close', () => {
-      this.activeSockets.delete(socket);
-    });
-
     let isFallback = false;
     let isEstablished = false;
     let isClosed = false;
