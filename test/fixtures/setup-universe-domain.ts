@@ -1,0 +1,31 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Sets GOOGLE_CLOUD_UNIVERSE_DOMAIN to the given value, or unsets it when the
+// value is undefined, for the duration of a test.
+export function setUniverseDomainEnv(
+  test: Tap.Test,
+  value: string | undefined
+): void {
+  const original = process.env.GOOGLE_CLOUD_UNIVERSE_DOMAIN;
+  const set = (v: string | undefined) => {
+    if (v === undefined) {
+      delete process.env.GOOGLE_CLOUD_UNIVERSE_DOMAIN;
+    } else {
+      process.env.GOOGLE_CLOUD_UNIVERSE_DOMAIN = v;
+    }
+  };
+  set(value);
+  test.teardown(() => set(original));
+}
