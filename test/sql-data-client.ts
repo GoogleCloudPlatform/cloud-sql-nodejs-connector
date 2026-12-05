@@ -15,6 +15,8 @@
 import t from 'tap';
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
+import crypto from 'node:crypto';
+import {once} from 'node:events';
 import * as net from 'node:net';
 import {resolve} from 'node:path';
 import {SqlDataClient} from '../src/sql-data-client';
@@ -91,6 +93,17 @@ function startFakeServer(
   });
 }
 
+// Resolves to true if the socket closes within timeoutMs.
+function waitForClose(socket: net.Socket, timeoutMs: number): Promise<boolean> {
+  return new Promise(res => {
+    const timer = setTimeout(() => res(false), timeoutMs);
+    socket.once('close', () => {
+      clearTimeout(timer);
+      res(true);
+    });
+  });
+}
+
 t.test('SqlDataClient socket tunnel', async t => {
   t.test('should transfer data bidirectionally', async t => {
     let serverReceivedStartSession = false;
@@ -152,7 +165,7 @@ t.test('SqlDataClient socket tunnel', async t => {
     t.ok(localPort > 0, 'should start local server and return a port');
 
     // Create a local socket connection
-    const socket = net.connect({port: localPort, host: '127.0.0.1'});
+    const socket = client.connect();
 
     await new Promise<void>((resolve, reject) => {
       socket.on('connect', () => {
@@ -186,6 +199,385 @@ t.test('SqlDataClient socket tunnel', async t => {
     t.ok(serverReceivedClientData, 'server should have received client data');
     t.ok(clientReceivedServerData, 'client should have received server data');
     t.ok(serverReceivedEnd, 'server should have received end stream signal');
+  });
+
+  for (const code of [
+    grpc.status.RESOURCE_EXHAUSTED,
+    grpc.status.FAILED_PRECONDITION,
+  ]) {
+    t.test(
+      `should not open a stream for a local socket without a token (${grpc.status[code]})`,
+      async t => {
+        let streams = 0;
+        const {server, port} = await startFakeServer(call => {
+          streams++;
+          call.on('data', request => {
+            if (request.start_session) {
+              call.emit('error', {code, details: 'error'});
+            }
+          });
+        });
+        t.teardown(() => {
+          server.forceShutdown();
+        });
+
+        const callbacks: string[] = [];
+        const client = new SqlDataClient({
+          instanceConnectionName: 'proj:reg:inst',
+          auth: mockAuth,
+          endpoint: `127.0.0.1:${port}`,
+          channelCredentials: grpc.credentials.createInsecure(),
+          getDirectSocket: () => {
+            callbacks.push('getDirectSocket');
+            return new net.Socket();
+          },
+          onUnsupported: () => callbacks.push('onUnsupported'),
+          onResourceExhausted: () => callbacks.push('onResourceExhausted'),
+          onSuccess: () => callbacks.push('onSuccess'),
+        });
+        const localPort = await client.start();
+        t.teardown(async () => {
+          await client.close();
+        });
+
+        // Another local process that found the port connects and sends data.
+        const foreign = net.connect({port: localPort, host: '127.0.0.1'});
+        foreign.on('error', () => {});
+        foreign.write(Buffer.alloc(64, 'x'));
+
+        t.ok(await waitForClose(foreign, 2000), 'should close the socket');
+        t.equal(streams, 0, 'should not open a SQL Data stream');
+        t.same(callbacks, [], 'should not call any callback');
+      }
+    );
+  }
+
+  t.test(
+    'should close a local socket immediately when no token is pending',
+    async t => {
+      let streams = 0;
+      const {server, port} = await startFakeServer(() => {
+        streams++;
+      });
+      t.teardown(() => {
+        server.forceShutdown();
+      });
+
+      const client = new SqlDataClient({
+        instanceConnectionName: 'proj:reg:inst',
+        auth: mockAuth,
+        endpoint: `127.0.0.1:${port}`,
+        channelCredentials: grpc.credentials.createInsecure(),
+        authTimeoutMs: 10 * 1000,
+      });
+      const localPort = await client.start();
+      t.teardown(async () => {
+        await client.close();
+      });
+
+      const foreign = net.connect({port: localPort, host: '127.0.0.1'});
+      foreign.on('error', () => {});
+
+      t.ok(
+        await waitForClose(foreign, 1000),
+        'should close idle foreign socket well before authTimeoutMs'
+      );
+      t.equal(streams, 0, 'should not open a SQL Data stream');
+    }
+  );
+
+  t.test(
+    'should close a pending socket that does not send a token in time',
+    async t => {
+      let streams = 0;
+      const {server, port} = await startFakeServer(() => {
+        streams++;
+      });
+      t.teardown(() => {
+        server.forceShutdown();
+      });
+
+      const client = new SqlDataClient({
+        instanceConnectionName: 'proj:reg:inst',
+        auth: mockAuth,
+        endpoint: `127.0.0.1:${port}`,
+        channelCredentials: grpc.credentials.createInsecure(),
+        authTimeoutMs: 100,
+      });
+      const localPort = await client.start();
+      t.teardown(async () => {
+        await client.close();
+      });
+
+      // Seed an active token so the socket enters the auth window.
+      client['authTokens'].add(Buffer.alloc(32, 1));
+
+      // Send part of a token, then nothing.
+      const foreign = net.connect({port: localPort, host: '127.0.0.1'});
+      foreign.on('error', () => {});
+      foreign.write(Buffer.alloc(16));
+
+      t.ok(await waitForClose(foreign, 2000), 'should close the socket');
+      t.equal(streams, 0, 'should not open a SQL Data stream');
+    }
+  );
+
+  t.test(
+    'should bound pending unauthenticated sockets and clear them once auth finishes',
+    async t => {
+      let streams = 0;
+      const {server, port} = await startFakeServer(call => {
+        streams++;
+        call.on('data', request => {
+          if (request.data) {
+            call.write({data: {first_byte_offset: 0, data: request.data.data}});
+          }
+        });
+      });
+      t.teardown(() => {
+        server.forceShutdown();
+      });
+
+      const client = new SqlDataClient({
+        instanceConnectionName: 'proj:reg:inst',
+        auth: mockAuth,
+        endpoint: `127.0.0.1:${port}`,
+        channelCredentials: grpc.credentials.createInsecure(),
+        authTimeoutMs: 10 * 1000,
+        maxPendingAuthSockets: 2,
+      });
+      const localPort = await client.start();
+      t.teardown(async () => {
+        await client.close();
+      });
+
+      const pendingToken = Buffer.alloc(32, 2);
+      client['authTokens'].add(pendingToken);
+
+      const connectSilent = async () => {
+        const accepted = once(client['server'], 'connection');
+        const s = net.connect({port: localPort, host: '127.0.0.1'});
+        s.on('error', () => {});
+        await accepted;
+        return s;
+      };
+
+      // Wrong 32-byte token during an active window is rejected without
+      // consuming the pending token or opening a stream.
+      const wrong = net.connect({port: localPort, host: '127.0.0.1'});
+      wrong.on('error', () => {});
+      wrong.write(Buffer.alloc(32, 9));
+      t.ok(
+        await waitForClose(wrong, 1000),
+        'should reject wrong 32-byte token while a token is pending'
+      );
+      t.equal(streams, 0, 'should not open a SQL Data stream');
+
+      const first = await connectSilent();
+      const second = await connectSilent();
+      const firstClosed = waitForClose(first, 1000);
+      const third = await connectSilent();
+
+      t.ok(await firstClosed, 'should evict oldest pending socket at cap');
+      t.equal(
+        client['pendingAuthSockets'].size,
+        2,
+        'pendingAuthSockets should not exceed maxPendingAuthSockets'
+      );
+
+      // Remove the dummy token and perform a real connect(); once its token
+      // is consumed and authTokens becomes empty, remaining pending sockets
+      // are closed immediately.
+      const secondClosed = waitForClose(second, 1000);
+      const thirdClosed = waitForClose(third, 1000);
+      const legit = client.connect();
+      client['authTokens'].delete(pendingToken);
+      legit.write('ok');
+      const [reply] = await once(legit, 'data');
+      t.same(reply, Buffer.from('ok'), 'legitimate socket should succeed');
+      t.ok(
+        await secondClosed,
+        'should close pending socket once last token is consumed'
+      );
+      t.ok(
+        await thirdClosed,
+        'should close remaining pending socket once last token is consumed'
+      );
+      t.equal(
+        client['pendingAuthSockets'].size,
+        0,
+        'pendingAuthSockets should be empty after auth finishes'
+      );
+      t.equal(streams, 1, 'should open exactly one stream');
+      legit.destroy();
+    }
+  );
+
+  t.test(
+    'should throw ESQLDATANOTSTARTED when connect is called before start or after close',
+    async t => {
+      const client = new SqlDataClient({
+        instanceConnectionName: 'proj:reg:inst',
+        auth: mockAuth,
+        endpoint: '127.0.0.1:1',
+        channelCredentials: grpc.credentials.createInsecure(),
+      });
+
+      t.throws(
+        () => client.connect(),
+        {name: 'CloudSQLConnectorError', code: 'ESQLDATANOTSTARTED'},
+        'should throw before start()'
+      );
+      t.equal(
+        client['authTokens'].size,
+        0,
+        'should not leave an auth token when connect() throws'
+      );
+
+      await client.start();
+      client['authTokens'].add(Buffer.alloc(32, 3));
+      await client.close();
+
+      t.equal(client['port'], undefined, 'close() should clear port');
+      t.equal(client['server'], undefined, 'close() should clear server');
+      t.equal(
+        client['authTokens'].size,
+        0,
+        'close() should clear issued auth tokens'
+      );
+      t.throws(
+        () => client.connect(),
+        {name: 'CloudSQLConnectorError', code: 'ESQLDATANOTSTARTED'},
+        'should throw after close()'
+      );
+    }
+  );
+
+  t.test('should accept each token only once', async t => {
+    let streams = 0;
+    const {server, port} = await startFakeServer(call => {
+      streams++;
+      call.on('data', request => {
+        if (request.data) {
+          call.write({data: {first_byte_offset: 0, data: request.data.data}});
+        }
+      });
+    });
+    t.teardown(() => {
+      server.forceShutdown();
+    });
+
+    const client = new SqlDataClient({
+      instanceConnectionName: 'proj:reg:inst',
+      auth: mockAuth,
+      endpoint: `127.0.0.1:${port}`,
+      channelCredentials: grpc.credentials.createInsecure(),
+    });
+    const localPort = await client.start();
+    t.teardown(async () => {
+      await client.close();
+    });
+
+    const issued = t.capture(crypto, 'randomBytes', crypto.randomBytes);
+    const socket = client.connect();
+    const token = issued()[0].returned as Buffer;
+    socket.write('hello');
+    await once(socket, 'data');
+    t.equal(streams, 1, 'should open a stream for the issued token');
+
+    // Keep an unrelated token pending so replay exercises token matching, not
+    // just the idle fast-reject path.
+    const otherToken = Buffer.alloc(32, 5);
+    if (otherToken.equals(token)) {
+      otherToken[0] ^= 1;
+    }
+    client['authTokens'].add(otherToken);
+
+    const replay = net.connect({port: localPort, host: '127.0.0.1'});
+    replay.on('error', () => {});
+    replay.write(Buffer.concat([token, Buffer.from('hello')]));
+
+    t.ok(await waitForClose(replay, 2000), 'should close the replaying socket');
+    t.equal(streams, 1, 'should not open a stream for a used token');
+    socket.destroy();
+  });
+
+  t.test(
+    'should strip the token and keep data written before the socket connects',
+    async t => {
+      const testClientData = Buffer.from('client hello');
+      const testServerData = Buffer.from('server hello');
+      let received = Buffer.alloc(0);
+      const {server, port} = await startFakeServer(call => {
+        call.on('data', request => {
+          if (request.data) {
+            received = Buffer.concat([received, request.data.data]);
+            if (received.length >= testClientData.length) {
+              call.write({data: {first_byte_offset: 0, data: testServerData}});
+            }
+          }
+        });
+      });
+      t.teardown(() => {
+        server.forceShutdown();
+      });
+
+      const client = new SqlDataClient({
+        instanceConnectionName: 'proj:reg:inst',
+        auth: mockAuth,
+        endpoint: `127.0.0.1:${port}`,
+        channelCredentials: grpc.credentials.createInsecure(),
+      });
+      await client.start();
+      t.teardown(async () => {
+        await client.close();
+      });
+
+      // Drivers can write as soon as they get the socket.
+      const socket = client.connect();
+      socket.write(testClientData);
+      const [reply] = await once(socket, 'data');
+
+      t.same(received, testClientData, 'server should only get driver data');
+      t.same(reply, testServerData, 'client should get server data');
+      socket.destroy();
+    }
+  );
+
+  t.test('close should destroy sockets that have not sent a token', async t => {
+    const {server, port} = await startFakeServer(() => {});
+    t.teardown(() => {
+      server.forceShutdown();
+    });
+
+    const client = new SqlDataClient({
+      instanceConnectionName: 'proj:reg:inst',
+      auth: mockAuth,
+      endpoint: `127.0.0.1:${port}`,
+      channelCredentials: grpc.credentials.createInsecure(),
+    });
+    const localPort = await client.start();
+
+    // Seed an active token so the socket stays pending until close().
+    client['authTokens'].add(Buffer.alloc(32, 4));
+    const accepted = once(client['server'], 'connection');
+    const foreign = net.connect({port: localPort, host: '127.0.0.1'});
+    foreign.on('error', () => {});
+    await accepted;
+    t.equal(
+      client['pendingAuthSockets'].size,
+      1,
+      'socket should be held pending before close()'
+    );
+
+    const closed = client.close();
+    t.ok(await waitForClose(foreign, 1000), 'should close the socket');
+    await closed;
+    t.equal(
+      client['pendingAuthSockets'].size,
+      0,
+      'pendingAuthSockets should be empty after close()'
+    );
   });
 
   t.test(
@@ -242,8 +634,8 @@ t.test('SqlDataClient socket tunnel', async t => {
         },
       });
 
-      const localPort = await client.start();
-      const socket = net.connect({port: localPort, host: '127.0.0.1'});
+      await client.start();
+      const socket = client.connect();
 
       let receivedData = Buffer.alloc(0);
       await new Promise<void>((resolve, reject) => {
@@ -301,8 +693,8 @@ t.test('SqlDataClient socket tunnel', async t => {
         channelCredentials: grpc.credentials.createInsecure(),
       });
 
-      const localPort = await client.start();
-      const socket = net.connect({port: localPort, host: '127.0.0.1'});
+      await client.start();
+      const socket = client.connect();
 
       let socketClosed = false;
       await new Promise<void>(resolve => {
@@ -357,8 +749,8 @@ t.test('SqlDataClient socket tunnel', async t => {
       channelCredentials: grpc.credentials.createInsecure(),
     });
 
-    const localPort = await client.start();
-    const socket = net.connect({port: localPort, host: '127.0.0.1'});
+    await client.start();
+    const socket = client.connect();
 
     let socketClosed = false;
     await new Promise<void>(resolve => {
@@ -406,8 +798,8 @@ t.test('SqlDataClient socket tunnel', async t => {
         channelCredentials: grpc.credentials.createInsecure(),
       });
 
-      const localPort = await client.start();
-      const socket = net.connect({port: localPort, host: '127.0.0.1'});
+      await client.start();
+      const socket = client.connect();
 
       let socketClosed = false;
       await new Promise<void>(resolve => {
@@ -460,12 +852,12 @@ t.test('SqlDataClient socket tunnel', async t => {
         },
       });
 
-      const localPort = await client.start();
+      await client.start();
       t.teardown(async () => {
         await client.close();
       });
 
-      const socket = net.connect({port: localPort, host: '127.0.0.1'});
+      const socket = client.connect();
       await new Promise<void>(resolve => {
         socket.on('connect', () => {
           socket.write(Buffer.from('hello'));
@@ -520,12 +912,12 @@ t.test('SqlDataClient socket tunnel', async t => {
         },
       });
 
-      const localPort = await client.start();
+      await client.start();
       t.teardown(async () => {
         await client.close();
       });
 
-      const socket = net.connect({port: localPort, host: '127.0.0.1'});
+      const socket = client.connect();
       await new Promise<void>(resolve => {
         socket.on('connect', () => {
           socket.write(Buffer.from('hello'));
@@ -574,12 +966,12 @@ t.test('SqlDataClient socket tunnel', async t => {
       },
     });
 
-    const localPort = await client.start();
+    await client.start();
     t.teardown(async () => {
       await client.close();
     });
 
-    const socket = net.connect({port: localPort, host: '127.0.0.1'});
+    const socket = client.connect();
     await new Promise<void>(resolve => {
       socket.on('data', () => {
         socket.end();
