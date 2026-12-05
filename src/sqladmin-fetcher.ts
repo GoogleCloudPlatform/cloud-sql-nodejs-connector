@@ -341,26 +341,18 @@ export class SQLAdminFetcher {
     region: string,
     dnsName: string
   ): Promise<string> {
-    const client = await this.adminAuth.getClient();
-    let rootUrl =
-      this.client.context._options.rootUrl ||
-      'https://sqladmin.googleapis.com/';
-    if (!rootUrl.endsWith('/')) {
-      rootUrl += '/';
-    }
-
     let dnsNameWithDot = dnsName;
     if (!dnsNameWithDot.endsWith('.')) {
       dnsNameWithDot += '.';
     }
 
-    const url = `${rootUrl}sql/v1beta4/locations/${region}/dns/${dnsNameWithDot}:resolveConnectSettings`;
-
     setupGaxiosConfig();
     try {
-      const res = await client.request<{connectionName?: string}>({
-        url,
-        method: 'GET',
+      // The generated client targets the configured universe domain and
+      // rejects credentials from another universe before sending the request.
+      const res = await this.client.connect.resolve({
+        location: region,
+        dnsName: dnsNameWithDot,
       });
       if (!res.data || !res.data.connectionName) {
         throw new CloudSQLConnectorError({

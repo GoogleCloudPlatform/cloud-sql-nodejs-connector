@@ -22,6 +22,7 @@ export interface SqlDataClientOptions {
   instanceConnectionName: string;
   auth: GoogleAuth<AuthClient>;
   endpoint?: string;
+  universeDomain?: string;
   streamTimeout?: number;
   keepAliveTimeMs?: number;
   keepAliveTimeoutMs?: number;
@@ -36,6 +37,7 @@ export class SqlDataClient {
   private readonly instanceConnectionName: string;
   private readonly auth: GoogleAuth<AuthClient>;
   private readonly endpoint: string;
+  private readonly universeDomain: string;
   private readonly streamTimeout: number;
   private readonly keepAliveTimeMs: number;
   private readonly keepAliveTimeoutMs: number;
@@ -55,7 +57,13 @@ export class SqlDataClient {
   constructor(opts: SqlDataClientOptions) {
     this.instanceConnectionName = opts.instanceConnectionName;
     this.auth = opts.auth;
-    this.endpoint = opts.endpoint || 'sqladmin.googleapis.com';
+    // Same precedence as the Google API client libraries: the option, then
+    // GOOGLE_CLOUD_UNIVERSE_DOMAIN, then googleapis.com.
+    this.universeDomain =
+      opts.universeDomain ||
+      process.env.GOOGLE_CLOUD_UNIVERSE_DOMAIN ||
+      'googleapis.com';
+    this.endpoint = opts.endpoint || `sqladmin.${this.universeDomain}`;
     this.streamTimeout = opts.streamTimeout || 2 * 60 * 60 * 1000; // 2 hours
     this.keepAliveTimeMs = opts.keepAliveTimeMs ?? 30 * 1000; // 30 seconds
     this.keepAliveTimeoutMs = opts.keepAliveTimeoutMs ?? 10 * 1000; // 10 seconds
@@ -96,6 +104,8 @@ export class SqlDataClient {
       servicePath,
       sslCreds: this.channelCredentials,
       port,
+      // google-gax checks that the credentials are from this universe domain.
+      universeDomain: this.universeDomain,
       'grpc.keepalive_time_ms': this.keepAliveTimeMs,
       'grpc.keepalive_timeout_ms': this.keepAliveTimeoutMs,
       'grpc.keepalive_permit_without_calls': 1,
@@ -108,6 +118,15 @@ export class SqlDataClient {
   async start(): Promise<number> {
     if (this.port !== undefined) {
       return this.port;
+    }
+    // Initialize the gRPC client first: google-gax checks the credentials'
+    // universe domain here, and streamSqlData would turn a failure into an
+    // unhandled rejection.
+    try {
+      await this.getClient().initialize();
+    } catch (err) {
+      this.client = undefined;
+      throw err;
     }
     return new Promise((resolvePromise, rejectPromise) => {
       this.server = net.createServer(async socket => {

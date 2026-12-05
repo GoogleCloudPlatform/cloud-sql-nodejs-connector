@@ -13,9 +13,15 @@
 // limitations under the License.
 
 import {EventEmitter} from 'node:events';
+import {AddressInfo, createServer} from 'node:net';
+import {Duplex} from 'node:stream';
+import * as grpc from '@grpc/grpc-js';
+import {v1beta4} from '@google-cloud/sql';
+import {Compute} from 'google-auth-library';
 import t from 'tap';
-import {Connector, cooldownBackoff} from '../src/connector';
+import {Connector, ConnectorOptions, cooldownBackoff} from '../src/connector';
 import {setupCredentials} from './fixtures/setup-credentials';
+import {setUniverseDomainEnv} from './fixtures/setup-universe-domain';
 import {IpAddressTypes} from '../src/ip-addresses';
 import {CA_CERT, CLIENT_CERT, CLIENT_KEY} from './fixtures/certs';
 import {AuthTypes} from '../src/auth-types';
@@ -1303,3 +1309,262 @@ t.test('Connector handles ResourceExhausted cooldown and reset', async t => {
 
   connector.close();
 });
+
+t.test(
+  'Connector uses the configured universe domain for SQL Data',
+  async t => {
+    const cases: {
+      name: string;
+      connectorOpts: ConnectorOptions;
+      env?: string;
+      want: {servicePath: string; port: number; universeDomain: string};
+    }[] = [
+      {
+        name: 'defaults to googleapis.com',
+        connectorOpts: {},
+        want: {
+          servicePath: 'sqladmin.googleapis.com',
+          port: 443,
+          universeDomain: 'googleapis.com',
+        },
+      },
+      {
+        name: 'universeDomain option',
+        connectorOpts: {universeDomain: 'my-universe.example'},
+        want: {
+          servicePath: 'sqladmin.my-universe.example',
+          port: 443,
+          universeDomain: 'my-universe.example',
+        },
+      },
+      {
+        name: 'GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable',
+        connectorOpts: {},
+        env: 'my-universe.example',
+        want: {
+          servicePath: 'sqladmin.my-universe.example',
+          port: 443,
+          universeDomain: 'my-universe.example',
+        },
+      },
+      {
+        name: 'universeDomain option overrides GOOGLE_CLOUD_UNIVERSE_DOMAIN',
+        connectorOpts: {universeDomain: 'option-universe.example'},
+        env: 'env-universe.example',
+        want: {
+          servicePath: 'sqladmin.option-universe.example',
+          port: 443,
+          universeDomain: 'option-universe.example',
+        },
+      },
+      {
+        name: 'explicit sqlDataEndpoint still wins',
+        connectorOpts: {
+          universeDomain: 'my-universe.example',
+          sqlDataEndpoint: 'sql-data.example.com:8443',
+        },
+        want: {
+          servicePath: 'sql-data.example.com',
+          port: 8443,
+          universeDomain: 'my-universe.example',
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      await t.test(c.name, async t => {
+        setupCredentials(t);
+        setUniverseDomainEnv(t, c.env);
+
+        // Run the real SqlDataClient, but capture the options it passes to the
+        // gRPC SqlDataServiceClient instead of opening a gRPC channel.
+        let clientOptions: Record<string, unknown> | undefined;
+        let onStream = () => {};
+        const {Connector} = t.mockRequire('../src/connector', {
+          '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
+            '@google-cloud/sql': {
+              v1beta4: {
+                SqlDataServiceClient: class {
+                  constructor(opts: Record<string, unknown>) {
+                    clientOptions = opts;
+                  }
+                  async initialize() {}
+                  streamSqlData() {
+                    onStream();
+                    return new Duplex({
+                      objectMode: true,
+                      read() {},
+                      write(_chunk, _encoding, callback) {
+                        callback();
+                      },
+                    });
+                  }
+                  async close() {}
+                },
+              },
+            },
+          }),
+        });
+
+        const connector = new Connector(c.connectorOpts);
+        t.teardown(() => connector.close());
+        const opts = await connector.getOptions({
+          ipType: IpAddressTypes.SQL_DATA,
+          instanceConnectionName: 'my-project:us-east1:my-instance',
+        });
+        const socket = opts.stream();
+        t.teardown(() => socket.destroy());
+        // Wait until the tunnel opens a stream for the connection.
+        await new Promise<void>(resolve => {
+          onStream = resolve;
+          socket.on('error', () => {});
+          socket.on('close', () => resolve());
+        });
+
+        t.strictSame(
+          {
+            servicePath: clientOptions?.servicePath,
+            port: clientOptions?.port,
+            universeDomain: clientOptions?.universeDomain,
+          },
+          c.want
+        );
+      });
+    }
+  }
+);
+
+t.test(
+  'Connector SQL Data only uses credentials from the configured universe',
+  async t => {
+    const configs: {
+      name: string;
+      connectorOpts: ConnectorOptions;
+      env?: string;
+      universe: string;
+      otherUniverse: string;
+    }[] = [
+      {
+        name: 'default',
+        connectorOpts: {},
+        universe: 'googleapis.com',
+        otherUniverse: 'my-universe.example',
+      },
+      {
+        name: 'universeDomain option',
+        connectorOpts: {universeDomain: 'my-universe.example'},
+        universe: 'my-universe.example',
+        otherUniverse: 'googleapis.com',
+      },
+      {
+        name: 'GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable',
+        connectorOpts: {},
+        env: 'my-universe.example',
+        universe: 'my-universe.example',
+        otherUniverse: 'googleapis.com',
+      },
+    ];
+
+    // The real gRPC client, with plaintext credentials for the loopback
+    // endpoint.
+    class LoopbackSqlDataServiceClient extends v1beta4.SqlDataServiceClient {
+      constructor(
+        opts: ConstructorParameters<typeof v1beta4.SqlDataServiceClient>[0]
+      ) {
+        super({...opts, sslCreds: grpc.credentials.createInsecure()});
+      }
+    }
+
+    // Starts a connector whose SQL Data endpoint is a plain TCP server that
+    // counts connection attempts. The credentials are GCE metadata server
+    // credentials, which report googleapis.com unless a universe is set.
+    const setup = async (
+      t: Tap.Test,
+      connectorOpts: ConnectorOptions,
+      credentialUniverse: string
+    ) => {
+      const endpoint = {connections: 0};
+      const server = createServer(conn => {
+        endpoint.connections++;
+        conn.destroy();
+      });
+      await new Promise<void>(resolve => {
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      t.teardown(() => {
+        server.close();
+      });
+
+      const {Connector} = t.mockRequire('../src/connector', {
+        '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
+          '@google-cloud/sql': {
+            v1beta4: {SqlDataServiceClient: LoopbackSqlDataServiceClient},
+          },
+        }),
+      });
+      const connector = new Connector({
+        ...connectorOpts,
+        auth: new Compute({universeDomain: credentialUniverse}),
+        sqlDataEndpoint: `127.0.0.1:${(server.address() as AddressInfo).port}`,
+      });
+      t.teardown(() => connector.close());
+
+      // Connects the way a driver does, sends some bytes and waits until the
+      // connector closes the socket.
+      const connect = async () => {
+        const opts = await connector.getOptions({
+          ipType: IpAddressTypes.SQL_DATA,
+          instanceConnectionName: 'my-project:us-east1:my-instance',
+        });
+        const socket = opts.stream();
+        await new Promise<void>(resolve => {
+          socket.on('error', () => {});
+          socket.on('close', () => resolve());
+          socket.write(Buffer.from('hello'));
+        });
+      };
+      return {endpoint, connect};
+    };
+
+    for (const config of configs) {
+      await t.test(
+        `connects with credentials from ${config.universe} (${config.name})`,
+        async t => {
+          setUniverseDomainEnv(t, config.env);
+          const {endpoint, connect} = await setup(
+            t,
+            config.connectorOpts,
+            config.universe
+          );
+
+          await connect();
+
+          t.ok(endpoint.connections > 0, 'should connect to the endpoint');
+        }
+      );
+
+      await t.test(
+        `rejects credentials from ${config.otherUniverse} (${config.name})`,
+        async t => {
+          setUniverseDomainEnv(t, config.env);
+          const {endpoint, connect} = await setup(
+            t,
+            config.connectorOpts,
+            config.otherUniverse
+          );
+
+          await t.rejects(connect(), {
+            message:
+              /does not match the universe domain found in the credentials/,
+          });
+
+          t.equal(
+            endpoint.connections,
+            0,
+            'should not connect to the endpoint'
+          );
+        }
+      );
+    }
+  }
+);
