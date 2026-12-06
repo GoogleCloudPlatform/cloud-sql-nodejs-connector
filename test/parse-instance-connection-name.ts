@@ -603,3 +603,79 @@ t.test('resolveDomainName with PSC DNS and CNAME', async t => {
     message: /CNAME lookup limit exceeded/,
   });
 });
+
+t.test(
+  'resolveDomainName rejects ambiguous multi-TXT and prefers CNAME over TXT',
+  async t => {
+    const {resolveDomainName} = t.mockRequire(
+      '../src/parse-instance-connection-name',
+      {
+        '../src/dns-lookup': {
+          resolveTxtRecord: async (name: string) => {
+            switch (name) {
+              case 'ambiguous.example.com':
+                return [
+                  'aaa-attacker:us-central1:rogue',
+                  'my-project:us-central1:victim',
+                ];
+              case 'mixed-and-dup.example.com':
+                return [
+                  'v=spf1 include:_spf.google.com ~all',
+                  'my-project:us-central1:my-instance',
+                  'my-project:us-central1:my-instance',
+                ];
+              case 'cname-with-forged-txt.example.com':
+                return ['attacker-project:us-central1:rogue-instance'];
+              default:
+                throw new Error('TXT not found');
+            }
+          },
+          resolveCnameRecord: async (name: string) => {
+            if (name === 'cname-with-forged-txt.example.com') {
+              return '0123456789ab.fedcba9876543.us-central1.sql-psc.goog';
+            }
+            throw new Error('CNAME not found');
+          },
+        },
+      }
+    );
+
+    const mockFetcher = {
+      resolveConnectSettings: async (region: string, dnsName: string) => {
+        t.equal(region, 'us-central1');
+        t.equal(dnsName, '0123456789ab.fedcba9876543.us-central1.sql-psc.goog');
+        return 'victim-project:us-central1:victim-instance';
+      },
+    };
+
+    // Multiple distinct valid ICNs in TXT must fail closed.
+    await t.rejects(resolveDomainName('ambiguous.example.com', mockFetcher), {
+      code: 'EDOMAINNAMELOOKUPFAILED',
+      message: /Multiple valid Cloud SQL instance connection names/,
+    });
+
+    // Non-ICN TXT records + duplicate identical valid ICN must succeed.
+    const mixed = await resolveDomainName(
+      'mixed-and-dup.example.com',
+      mockFetcher
+    );
+    t.same(mixed, {
+      projectId: 'my-project',
+      regionId: 'us-central1',
+      instanceId: 'my-instance',
+      domainName: 'mixed-and-dup.example.com',
+    });
+
+    // CNAME takes precedence over a forged TXT record at the same owner name.
+    const cnameWins = await resolveDomainName(
+      'cname-with-forged-txt.example.com',
+      mockFetcher
+    );
+    t.same(cnameWins, {
+      projectId: 'victim-project',
+      regionId: 'us-central1',
+      instanceId: 'victim-instance',
+      domainName: 'cname-with-forged-txt.example.com',
+    });
+  }
+);
