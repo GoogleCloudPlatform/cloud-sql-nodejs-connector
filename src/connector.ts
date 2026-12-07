@@ -205,7 +205,8 @@ export interface ConnectorOptions {
   sqlAdminAPIEndpoint?: string;
   /**
    * The Trusted Partner Cloud (TPC) Domain DNS of the service used to make requests.
-   * Defaults to `googleapis.com`.
+   * Defaults to the `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable, or
+   * `googleapis.com` if it is not set.
    */
   universeDomain?: string;
   userAgent?: string;
@@ -224,6 +225,7 @@ export class Connector {
   private readonly localProxies: Set<Server>;
   private readonly sockets: Set<Socket>;
   private readonly sqlDataEndpoint?: string;
+  private readonly universeDomain?: string;
   private readonly sqlDataStreamTimeout?: number;
   private readonly sqlDataKeepAliveTimeMs?: number;
   private readonly sqlDataKeepAliveTimeoutMs?: number;
@@ -243,6 +245,7 @@ export class Connector {
     this.localProxies = new Set();
     this.sockets = new Set();
     this.sqlDataEndpoint = opts.sqlDataEndpoint;
+    this.universeDomain = opts.universeDomain;
     this.sqlDataStreamTimeout = opts.sqlDataStreamTimeout;
     this.sqlDataKeepAliveTimeMs = opts.sqlDataKeepAliveTimeMs;
     this.sqlDataKeepAliveTimeoutMs = opts.sqlDataKeepAliveTimeoutMs;
@@ -422,6 +425,7 @@ export class Connector {
         instanceConnectionName: connectionName,
         auth: this.sqlAdminFetcher.adminAuth,
         endpoint: opts.sqlDataEndpoint || this.sqlDataEndpoint,
+        universeDomain: this.universeDomain,
         streamTimeout: opts.sqlDataStreamTimeout || this.sqlDataStreamTimeout,
         keepAliveTimeMs:
           opts.sqlDataKeepAliveTimeMs || this.sqlDataKeepAliveTimeMs,

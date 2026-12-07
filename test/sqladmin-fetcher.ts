@@ -16,6 +16,7 @@ import t from 'tap';
 import {InstanceConnectionInfo} from '../src/instance-connection-info';
 import {CLIENT_CERT} from './fixtures/certs';
 import {AuthTypes} from '../src/auth-types';
+import {setUniverseDomainEnv} from './fixtures/setup-universe-domain';
 import {sqladmin_v1beta4} from '@googleapis/sqladmin';
 import Schema$DnsNameMapping = sqladmin_v1beta4.Schema$DnsNameMapping;
 
@@ -38,6 +39,9 @@ interface SQLAdminClientGetResponse {
 interface SQLAdminClientGenerateEphemeralCertResponse {
   ephemeralCert: void | {cert?: string};
 }
+interface SQLAdminClientResolveResponse {
+  connectionName?: string;
+}
 interface SQLAdminClient {
   get: ({
     requestBody,
@@ -49,11 +53,16 @@ interface SQLAdminClient {
   }: {
     requestBody?: unknown;
   }) => void | {data?: void | SQLAdminClientGenerateEphemeralCertResponse};
+  resolve: (params: {
+    location: string;
+    dnsName: string;
+  }) => Promise<void | {data?: void | SQLAdminClientResolveResponse}>;
 }
 let sqlAdminOptions: SQLAdminOptions;
 const sqlAdminClient: SQLAdminClient = {
   get() {},
   generateEphemeralCert() {},
+  async resolve() {},
 };
 
 class Sqladmin {
@@ -152,6 +161,7 @@ const mockSQLAdminGenerateEphemeralCert = (
 t.afterEach(() => {
   sqlAdminClient.get = () => {};
   sqlAdminClient.generateEphemeralCert = () => {};
+  sqlAdminClient.resolve = async () => {};
 });
 
 t.test('constructor loginAuth using GoogleAuth instance', async t => {
@@ -521,33 +531,15 @@ t.test('getEphemeralCertificate sets access token on IAM', async t => {
 });
 
 t.test('resolveConnectSettings', async t => {
-  const mockRequest = async (opts: {method: string; url: string}) => {
-    t.equal(opts.method, 'GET');
-    t.equal(
-      opts.url,
-      'https://sqladmin.googleapis.com/sql/v1beta4/locations/us-central1/dns/my-dns.example.com.:resolveConnectSettings'
-    );
+  sqlAdminClient.resolve = async ({location, dnsName}) => {
+    t.equal(location, 'us-central1');
+    t.equal(dnsName, 'my-dns.example.com.');
     return {
       data: {
         connectionName: 'my-project:us-central1:my-instance',
       },
     };
   };
-
-  const {SQLAdminFetcher} = t.mockRequire('../src/sqladmin-fetcher', {
-    'google-auth-library': {
-      GoogleAuth: class {
-        async getClient() {
-          return {
-            request: mockRequest,
-          };
-        }
-      },
-    },
-    '@googleapis/sqladmin': {
-      sqladmin_v1beta4: {Sqladmin},
-    },
-  });
 
   const fetcher = new SQLAdminFetcher();
   const connectionName = await fetcher.resolveConnectSettings(
@@ -558,31 +550,129 @@ t.test('resolveConnectSettings', async t => {
 });
 
 t.test('resolveConnectSettings error', async t => {
-  const mockRequest = async () => {
+  sqlAdminClient.resolve = async () => {
     throw new Error('API error');
   };
 
-  const {SQLAdminFetcher} = t.mockRequire('../src/sqladmin-fetcher', {
-    'google-auth-library': {
-      GoogleAuth: class {
-        async getClient() {
-          return {
-            request: mockRequest,
-          };
-        }
-      },
-    },
-    '@googleapis/sqladmin': {
-      sqladmin_v1beta4: {Sqladmin},
-    },
-  });
-
   const fetcher = new SQLAdminFetcher();
-  t.rejects(
+  await t.rejects(
     fetcher.resolveConnectSettings('us-central1', 'my-dns.example.com'),
     {
       code: 'ENOSQLADMINRESOLVE',
       message: /Failed to resolve connect settings for DNS name/,
     }
   );
+});
+
+t.test('resolveConnectSettings universe domain', async t => {
+  // Use the real @googleapis/sqladmin client, so the request goes through
+  // the universe domain handling of googleapis-common. The auth client
+  // records the URL of each request it is asked to send.
+  const {SQLAdminFetcher} = t.mockRequire('../src/sqladmin-fetcher', {});
+  class RecordingAuthClient {
+    readonly universeDomain: string;
+    readonly requests: string[] = [];
+    constructor(universeDomain: string) {
+      this.universeDomain = universeDomain;
+    }
+    async request(opts: {url: string}) {
+      this.requests.push(String(opts.url));
+      return {data: {connectionName: 'my-project:us-central1:my-instance'}};
+    }
+  }
+  const resolveUrl = (host: string) =>
+    `https://${host}/sql/v1beta4/locations/us-central1/dns/my-dns.example.com.:resolveConnectSettings`;
+
+  t.test('defaults to googleapis.com', async t => {
+    setUniverseDomainEnv(t, undefined);
+    const authClient = new RecordingAuthClient('googleapis.com');
+    const fetcher = new SQLAdminFetcher({loginAuth: authClient});
+    t.equal(
+      await fetcher.resolveConnectSettings('us-central1', 'my-dns.example.com'),
+      'my-project:us-central1:my-instance'
+    );
+    t.strictSame(authClient.requests, [resolveUrl('sqladmin.googleapis.com')]);
+  });
+
+  t.test('rejects credentials from another universe (default)', async t => {
+    setUniverseDomainEnv(t, undefined);
+    const authClient = new RecordingAuthClient('my-universe.example');
+    const fetcher = new SQLAdminFetcher({loginAuth: authClient});
+    const err = await fetcher
+      .resolveConnectSettings('us-central1', 'my-dns.example.com')
+      .then(
+        () => undefined,
+        (e: {code: string; errors: Error[]}) => e
+      );
+    t.equal(err?.code, 'ENOSQLADMINRESOLVE');
+    t.match(
+      err?.errors[0]?.message,
+      /does not match the universe domain found in the credentials/
+    );
+    t.strictSame(authClient.requests, [], 'should not send any request');
+  });
+
+  t.test('explicit sqlAdminAPIEndpoint still wins', async t => {
+    setUniverseDomainEnv(t, undefined);
+    const authClient = new RecordingAuthClient('my-universe.example');
+    const fetcher = new SQLAdminFetcher({
+      loginAuth: authClient,
+      universeDomain: 'my-universe.example',
+      sqlAdminAPIEndpoint: 'https://custom-admin.example.com',
+    });
+    t.equal(
+      await fetcher.resolveConnectSettings('us-central1', 'my-dns.example.com'),
+      'my-project:us-central1:my-instance'
+    );
+    t.strictSame(authClient.requests, [resolveUrl('custom-admin.example.com')]);
+  });
+
+  const configs = [
+    {name: 'universeDomain option', universeDomain: 'my-universe.example'},
+    {name: 'GOOGLE_CLOUD_UNIVERSE_DOMAIN', env: 'my-universe.example'},
+  ];
+  for (const config of configs) {
+    t.test(`uses the configured universe (${config.name})`, async t => {
+      setUniverseDomainEnv(t, config.env);
+      const authClient = new RecordingAuthClient('my-universe.example');
+      const fetcher = new SQLAdminFetcher({
+        loginAuth: authClient,
+        universeDomain: config.universeDomain,
+      });
+      t.equal(
+        await fetcher.resolveConnectSettings(
+          'us-central1',
+          'my-dns.example.com'
+        ),
+        'my-project:us-central1:my-instance'
+      );
+      t.strictSame(authClient.requests, [
+        resolveUrl('sqladmin.my-universe.example'),
+      ]);
+    });
+
+    t.test(
+      `rejects credentials from another universe (${config.name})`,
+      async t => {
+        setUniverseDomainEnv(t, config.env);
+        const authClient = new RecordingAuthClient('googleapis.com');
+        const fetcher = new SQLAdminFetcher({
+          loginAuth: authClient,
+          universeDomain: config.universeDomain,
+        });
+        const err = await fetcher
+          .resolveConnectSettings('us-central1', 'my-dns.example.com')
+          .then(
+            () => undefined,
+            (e: {code: string; errors: Error[]}) => e
+          );
+        t.equal(err?.code, 'ENOSQLADMINRESOLVE');
+        t.match(
+          err?.errors[0]?.message,
+          /does not match the universe domain found in the credentials/
+        );
+        t.strictSame(authClient.requests, [], 'should not send any request');
+      }
+    );
+  }
 });
