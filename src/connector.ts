@@ -18,7 +18,12 @@ import {TLSSocket} from 'node:tls';
 import {promisify} from 'node:util';
 import {AuthClient, GoogleAuth} from 'google-auth-library';
 import {CloudSQLInstance} from './cloud-sql-instance';
-import {getSocket, isAuthorizedDomainName} from './socket';
+import {
+  formatCnFallbackWarning,
+  getSocket,
+  isAuthorizedDomainName,
+  normalizeDnsName,
+} from './socket';
 import {IpAddressTypes} from './ip-addresses';
 import {AuthTypes} from './auth-types';
 import {SQLAdminFetcher} from './sqladmin-fetcher';
@@ -245,6 +250,7 @@ export class Connector {
     string,
     CachedAuthoritativeDnsNames
   >();
+  private readonly warnedCnFallbackKeys = new Set<string>();
 
   constructor(opts: ConnectorOptions = {}) {
     this.sqlAdminFetcher = new SQLAdminFetcher({
@@ -444,6 +450,8 @@ export class Connector {
         instanceDnsNames: dnsNames,
         serverName: instanceInfo.domainName || dnsName, // use the configured domain name, or the instance dnsName.
         databaseVersion,
+        onCnFallback: (domainName, icn) =>
+          this.warnCnFallbackOnce(domainName, icn),
       });
       tlsSocket.once('error', () => {
         cloudSqlInstance.forceRefresh();
@@ -461,6 +469,18 @@ export class Connector {
       message: 'Invalid Cloud SQL Instance info',
       code: 'EBADINSTANCEINFO',
     });
+  }
+
+  private warnCnFallbackOnce(
+    domainName: string,
+    instanceConnectionName: string
+  ): void {
+    const key = `${normalizeDnsName(domainName)}\0${instanceConnectionName}`;
+    if (this.warnedCnFallbackKeys.has(key)) {
+      return;
+    }
+    this.warnedCnFallbackKeys.add(key);
+    console.warn(formatCnFallbackWarning(domainName, instanceConnectionName));
   }
 
   private async developerEditionOptions(

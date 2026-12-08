@@ -14,7 +14,11 @@
 
 import tls from 'node:tls';
 import t from 'tap';
-import {getSocket, validateCertificate} from '../src/socket';
+import {
+  formatCnFallbackWarning,
+  getSocket,
+  validateCertificate,
+} from '../src/socket';
 import {CA_CERT, CLIENT_CERT, CLIENT_KEY} from './fixtures/certs';
 import {setupTLSServer} from './fixtures/setup-tls-server';
 import {parseInstanceConnectionName} from '../src/parse-instance-connection-name';
@@ -561,6 +565,162 @@ t.test('validateCertificate domainName metadata authorization', async t => {
           if (tc.expectedCode) {
             t.match(err, {code: tc.expectedCode});
           }
+        }
+      })
+    )
+  );
+});
+
+t.test('validateCertificate CN fallback warning', async t => {
+  interface WarnTestCase {
+    desc: string;
+    icn: string;
+    domainName?: string;
+    instanceDnsName: string;
+    instanceDnsNames?: string[];
+    serverCaMode?: string;
+    databaseVersion?: string;
+    san?: string;
+    cn?: string;
+    valid: boolean;
+    wantWarn: boolean;
+  }
+
+  const tcs: WarnTestCase[] = [
+    {
+      desc: 'warns on unauthorized custom TXT fallback for GOOGLE_MANAGED_INTERNAL_CA',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'custom.example.com',
+      instanceDnsName: 'inst.us-central1.sql.goog',
+      instanceDnsNames: ['inst.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      cn: 'myProject:myInstance',
+      valid: true,
+      wantWarn: true,
+    },
+    {
+      desc: 'warns on authorized domain missing cert SAN fallback',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'inst.us-central1.sql-psa.goog',
+      instanceDnsName: 'inst.us-central1.sql-psa.goog',
+      instanceDnsNames: ['inst.us-central1.sql-psa.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      cn: 'myProject:myInstance',
+      valid: true,
+      wantWarn: true,
+    },
+    {
+      desc: 'does not warn when authorized domain matches SAN',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'custom.example.com',
+      instanceDnsName: 'custom.example.com',
+      instanceDnsNames: ['custom.example.com'],
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+      san: 'custom.example.com',
+      cn: 'myProject:myInstance',
+      valid: true,
+      wantWarn: false,
+    },
+    {
+      desc: 'does not warn for plain instance connection name CN fallback',
+      icn: 'myProject:myRegion:myInstance',
+      instanceDnsName: 'inst.us-central1.sql.goog',
+      instanceDnsNames: ['inst.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      cn: 'myProject:myInstance',
+      valid: true,
+      wantWarn: false,
+    },
+    {
+      desc: 'does not warn when unauthorized domain fails on CAS instance',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'custom.example.com',
+      instanceDnsName: 'inst.us-central1.sql.goog',
+      instanceDnsNames: ['inst.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'custom.example.com',
+      cn: 'myProject:myInstance',
+      valid: false,
+      wantWarn: false,
+    },
+    {
+      desc: 'does not warn when unauthorized google-managed domain fails on legacy internal CA',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'write.victim.global.sql-psc.goog',
+      instanceDnsName: 'inst.us-central1.sql.goog',
+      instanceDnsNames: ['inst.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      cn: 'myProject:myInstance',
+      valid: false,
+      wantWarn: false,
+    },
+    {
+      desc: 'does not warn when temporary SQL Server exception fails missing SAN',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.grp.proj.global.sql-psa.goog',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      cn: 'myProject:myInstance',
+      valid: false,
+      wantWarn: false,
+    },
+    {
+      desc: 'does not warn when CN check fails on unauthorized custom domain',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'custom.example.com',
+      instanceDnsName: 'inst.us-central1.sql.goog',
+      instanceDnsNames: ['inst.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      cn: 'otherProject:otherInstance',
+      valid: false,
+      wantWarn: false,
+    },
+  ];
+
+  await Promise.all(
+    tcs.map(tc =>
+      t.test(tc.desc, async t => {
+        const cert = {
+          subject: tc.cn ? {CN: tc.cn} : undefined,
+          subjectaltname: tc.san ? 'DNS:' + tc.san : undefined,
+        } as tls.PeerCertificate;
+
+        const instanceInfo = parseInstanceConnectionName(tc.icn);
+        if (tc.domainName) {
+          instanceInfo.domainName = tc.domainName;
+        }
+
+        const warnings: Array<{domain: string; icn: string}> = [];
+        const err = validateCertificate(
+          instanceInfo,
+          tc.instanceDnsName,
+          tc.domainName || tc.instanceDnsName,
+          tc.instanceDnsNames,
+          tc.serverCaMode,
+          tc.databaseVersion,
+          (domain, icn) => warnings.push({domain, icn})
+        )(tc.domainName || tc.instanceDnsName, cert);
+
+        if (tc.valid) {
+          t.equal(err, undefined, 'want no error');
+        } else {
+          t.ok(err, 'want error');
+        }
+
+        if (tc.wantWarn) {
+          t.equal(warnings.length, 1, 'want 1 warning');
+          t.equal(warnings[0].domain, tc.domainName);
+          t.equal(warnings[0].icn, tc.icn);
+          const formatted = formatCnFallbackWarning(
+            warnings[0].domain,
+            warnings[0].icn
+          );
+          t.match(formatted, /Insecure DNS configuration/);
+          t.match(formatted, /CUSTOMER_MANAGED_CAS_CA/);
+        } else {
+          t.equal(warnings.length, 0, 'want no warning');
         }
       })
     )

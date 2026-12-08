@@ -42,6 +42,7 @@ export interface SocketOptions {
   instanceDnsNames?: string[];
   serverName: string;
   databaseVersion?: string;
+  onCnFallback?: (domainName: string, instanceConnectionName: string) => void;
 }
 
 function isCasManagedCertificate(serverCaMode?: string): boolean {
@@ -57,6 +58,29 @@ function stripTrailingDot(name: string): string {
     return name.slice(0, -1);
   }
   return name;
+}
+
+export function normalizeDnsName(name: string): string {
+  return stripTrailingDot(name).toLowerCase();
+}
+
+export function formatCnFallbackWarning(
+  domainName: string,
+  instanceConnectionName: string
+): string {
+  return (
+    `Insecure DNS configuration for "${domainName}" on Cloud SQL instance "${instanceConnectionName}": ` +
+    'server certificate could not verify the configured hostname and fell back to Subject CN. ' +
+    'To secure this connection, configure a custom SAN using CUSTOMER_MANAGED_CAS_CA or ' +
+    'connect using an instance connection name or Google-managed DNS name.'
+  );
+}
+
+function defaultWarnCnFallback(
+  domainName: string,
+  instanceConnectionName: string
+): void {
+  console.warn(formatCnFallbackWarning(domainName, instanceConnectionName));
 }
 
 /**
@@ -168,8 +192,10 @@ export function validateCertificate(
   serverName: string,
   instanceDnsNames?: string[],
   serverCaMode?: string,
-  databaseVersion?: string
+  databaseVersion?: string,
+  onCnFallback?: (domainName: string, instanceConnectionName: string) => void
 ) {
+  const warnCnFallback = onCnFallback ?? defaultWarnCnFallback;
   return (hostname: string, cert: tls.PeerCertificate): Error | undefined => {
     if (!cert) {
       return new CloudSQLConnectorError({
@@ -179,6 +205,9 @@ export function validateCertificate(
     }
 
     if (instanceInfo.domainName) {
+      const icn =
+        `${instanceInfo.projectId}:${instanceInfo.regionId}:` +
+        `${instanceInfo.instanceId}`;
       const authorized = isAuthorizedDomainName(
         instanceInfo.domainName,
         instanceDnsNames,
@@ -195,9 +224,6 @@ export function validateCertificate(
           isCasManagedCertificate(serverCaMode) ||
           isGoogleManagedCloudSqlDomain(instanceInfo.domainName)
         ) {
-          const icn =
-            `${instanceInfo.projectId}:${instanceInfo.regionId}:` +
-            `${instanceInfo.instanceId}`;
           return new CloudSQLConnectorError({
             message:
               `Configured domain name ${instanceInfo.domainName} is not ` +
@@ -205,7 +231,11 @@ export function validateCertificate(
             code: 'EBADSQLADMINVERIFYCERT',
           });
         }
-        return checkCn(instanceInfo, cert);
+        const cnErr = checkCn(instanceInfo, cert);
+        if (!cnErr) {
+          warnCnFallback(instanceInfo.domainName, icn);
+        }
+        return cnErr;
       }
 
       const expectedDomain = stripTrailingDot(instanceInfo.domainName);
@@ -222,6 +252,7 @@ export function validateCertificate(
         if (cnErr) {
           return err;
         }
+        warnCnFallback(instanceInfo.domainName, icn);
       }
       return undefined;
     }
@@ -288,6 +319,7 @@ export function getSocket(
     instanceDnsNames,
     serverName,
     databaseVersion,
+    onCnFallback,
   }: SocketOptions,
   onSecureConnect?: () => void
 ): tls.TLSSocket {
@@ -308,7 +340,8 @@ export function getSocket(
       serverName,
       instanceDnsNames,
       serverCaMode,
-      databaseVersion
+      databaseVersion,
+      onCnFallback
     ),
   };
   const tlsSocket = tls.connect(socketOpts, onSecureConnect);
