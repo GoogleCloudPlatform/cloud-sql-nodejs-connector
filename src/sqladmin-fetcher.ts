@@ -208,9 +208,9 @@ export class SQLAdminFetcher {
     if (!res.data) {
       throw new CloudSQLConnectorError({
         message:
-          `Failed to find metadata on project id: ${projectId} ` +
-          `and instance id: ${instanceId}. Ensure network connectivity and ` +
-          'validate the provided `instanceConnectionName` config value',
+          `Failed to retrieve instance metadata for project "${projectId}" ` +
+          `and instance "${instanceId}": Cloud SQL Admin API returned no ` +
+          'response data.',
         code: 'ENOSQLADMIN',
       });
     }
@@ -304,9 +304,9 @@ export class SQLAdminFetcher {
     if (!res.data) {
       throw new CloudSQLConnectorError({
         message:
-          `Failed to find metadata on project id: ${projectId} ` +
-          `and instance id: ${instanceId}. Ensure network connectivity and ` +
-          'validate the provided `instanceConnectionName` config value',
+          'Failed to generate an ephemeral certificate for project ' +
+          `"${projectId}" and instance "${instanceId}": Cloud SQL Admin API ` +
+          'returned no response data.',
         code: 'ENOSQLADMIN',
       });
     }
