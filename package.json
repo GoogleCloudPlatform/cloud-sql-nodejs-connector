@@ -88,7 +88,7 @@
     "url": "git+https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector"
   },
   "dependencies": {
-    "@google-cloud/sql": "^0.34.0",
+    "@google-cloud/sql": "^0.35.0",
     "@googleapis/sqladmin": "^43.0.0",
     "@grpc/grpc-js": "^1.14.7",
     "gaxios": "^8.4.0",
