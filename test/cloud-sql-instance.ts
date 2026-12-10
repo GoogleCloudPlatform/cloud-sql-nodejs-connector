@@ -335,6 +335,46 @@ t.test('CloudSQLInstance', async t => {
     CloudSQLInstance.prototype.cancelRefresh.call(instance);
   });
 
+  t.test(
+    'forceRefresh does not leave a failed background refresh unhandled',
+    async t => {
+      const instance = new CloudSQLInstance({
+        options: {
+          ipType: IpAddressTypes.PUBLIC,
+          authType: AuthTypes.PASSWORD,
+          instanceConnectionName: 'my-project:us-east1:my-instance',
+          sqlAdminFetcher: fetcher,
+        },
+      });
+      t.after(() => instance.close());
+
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      t.after(() => process.off('unhandledRejection', onUnhandled));
+
+      let started!: () => void;
+      const startedPromise = new Promise<void>(resolve => (started = resolve));
+      let fail!: (err: Error) => void;
+      const background = new Promise<never>((_, reject) => (fail = reject));
+      instance.performRefresh = () => {
+        started();
+        return background;
+      };
+
+      instance.scheduleRefresh(0);
+      await startedPromise;
+      const waiter = instance.forceRefresh();
+      instance.close();
+      fail(new Error('refresh failed'));
+      await waiter;
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+
+      t.same(unhandled, [], 'should not leave an unhandled rejection');
+    }
+  );
+
   t.test('refresh post-forceRefresh', async t => {
     const instance = new CloudSQLInstance({
       options: {

@@ -252,7 +252,10 @@ export class CloudSQLInstance {
     if (this.next) {
       return new Promise(resolve => {
         if (this.next) {
-          this.next.finally(resolve);
+          this.next.then(
+            () => resolve(),
+            () => resolve()
+          );
         } else {
           resolve();
         }
@@ -269,7 +272,10 @@ export class CloudSQLInstance {
         if (this.next) {
           // If there is a refresh promise in progress, resolve this promise
           // when the refresh is complete.
-          this.next.finally(resolve);
+          this.next.then(
+            () => resolve(),
+            () => resolve()
+          );
         } else {
           // Else resolve immediately.
           resolve();
@@ -696,7 +702,11 @@ export class CloudSQLInstance {
     if (this.closed) {
       return;
     }
-    this.scheduledRefreshID = setTimeout(() => this.refresh(), delay);
+    this.scheduledRefreshID = setTimeout(() => {
+      // Nobody awaits a background refresh. A failure here is either handed
+      // to a caller of refresh() or retried, so don't leave it unhandled.
+      Promise.resolve(this.refresh()).catch(() => {});
+    }, delay);
   }
 
   cancelRefresh(): void {
