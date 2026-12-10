@@ -319,7 +319,7 @@ t.test('getInstanceMetadata no response data', async t => {
     fetcher.getInstanceMetadata(instanceConnectionInfo),
     {
       message:
-        'Failed to find metadata on project id: no-response-data-project and instance id: no-response-data-instance. Ensure network connectivity and validate the provided `instanceConnectionName` config value',
+        'Failed to retrieve instance metadata for project "no-response-data-project" and instance "no-response-data-instance": Cloud SQL Admin API returned no response data.',
       code: 'ENOSQLADMIN',
     },
     'should throw no response data error'
@@ -433,7 +433,7 @@ t.test('getEphemeralCertificate no response data', async t => {
     ),
     {
       message:
-        'Failed to find metadata on project id: no-response-data-project and instance id: no-response-data-instance. Ensure network connectivity and validate the provided `instanceConnectionName` config value',
+        'Failed to generate an ephemeral certificate for project "no-response-data-project" and instance "no-response-data-instance": Cloud SQL Admin API returned no response data.',
       code: 'ENOSQLADMIN',
     },
     'should throw no response data error on no ephemeral cert response data'
