@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.13.2](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/compare/v1.13.1...v1.13.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* authenticate connections to the local SQL Data listener ([#667](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/667)) ([094f541](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/094f5410623e9105a3a5d714b57b7663923d7d4b))
+* handle failed background refresh after close ([#669](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/669)) ([47d577b](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/47d577ba9c68009e790f619ac903f4ed801c0af7))
+* update dependencies to latest ([#650](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/650)) ([6234607](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/623460791fbb16b77e7b9918fbb6dc68be384b84))
+* update dependencies to latest ([#652](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/652)) ([db8ef76](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/db8ef76a34014bbfd5cef9485f93ebaf95d5f0b6))
+* update dependencies to latest ([#654](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/654)) ([16ddeed](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/16ddeed393c404689efea72012e36c00f27c7a17))
+* update dependencies to latest ([#655](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/655)) ([761a4d7](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/761a4d7bf71565af0b492e4c26f277aff030abd0))
+* update dependencies to latest ([#660](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/660)) ([9f79ea0](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/9f79ea0f7b7be78a0b174e083e1bb5d054cf5a5d))
+* update dependencies to latest ([#661](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/661)) ([11184e5](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/11184e596dc598cf9d67e382fdcb276ec7347197))
+* update dependencies to latest ([#663](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/663)) ([9f23a78](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/9f23a78705d3b75aff6cbf8154ca07740208b639))
+* update dependencies to latest ([#664](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/664)) ([59f1125](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/59f11255e20be2633555d402cce7d70cdb45f6b3))
+* update dependencies to latest ([#665](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/665)) ([bd8aa2e](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/bd8aa2ec1f6ed649cbd358963cbaedf6d6d2aa5c))
+* update dependencies to latest ([#670](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/670)) ([33fcc7f](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/33fcc7fc998a5e8439e9d12862effcd324dde5dd))
+* update dependencies to latest ([#671](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/671)) ([ecece12](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/ecece12d8276eb8a12a4e352d20cede8b5e94fcc))
+* update dependencies to latest ([#672](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/672)) ([0da8448](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/0da84483888608064e992714083bc7b7dabe9719))
+* update dependencies to latest ([#673](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/673)) ([36c876f](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/36c876f52528fd58fa81bf6dfee8affd0f3723d3))
+* use the configured universe domain for SQL Data and DNS resolution ([#666](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/issues/666)) ([d3f70d3](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/commit/d3f70d3722c35113d7bb725539aeb032e2924d0d))
+
 ## [1.13.1](https://github.com/GoogleCloudPlatform/cloud-sql-nodejs-connector/compare/v1.13.0...v1.13.1) (2026-11-23)
 
 
