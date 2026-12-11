@@ -23,13 +23,70 @@ import {IpAddresses} from './ip-addresses';
 import {CloudSQLConnectorError} from './errors';
 import {getNearestExpiration} from './time';
 import {AuthTypes} from './auth-types';
+import {isGoogleManagedCloudSqlDomain} from './socket';
 
 export interface InstanceMetadata {
   ipAddresses: IpAddresses;
   serverCaCert?: SslCert;
   serverCaMode: string;
   dnsName: string;
+  dnsNames?: string[];
   databaseVersion?: string;
+}
+
+type ConnectSettingsWithCustomSans = sqladmin_v1beta4.Schema$ConnectSettings & {
+  customSubjectAlternativeNames?: string[] | null;
+};
+
+function stripTrailingDot(name: string): string {
+  if (name.endsWith('.')) {
+    return name.slice(0, -1);
+  }
+  return name;
+}
+
+function collectAuthoritativeDnsNames(
+  dnsNames: sqladmin_v1beta4.Schema$DnsNameMapping[] | null | undefined,
+  legacyDnsName: string | null | undefined,
+  customSans: string[] | null | undefined
+): string[] {
+  const seen = new Set<string>();
+  const collected: string[] = [];
+
+  const addName = (rawName: string | null | undefined) => {
+    if (!rawName) {
+      return;
+    }
+    const normalized = stripTrailingDot(rawName);
+    if (!normalized) {
+      return;
+    }
+    const key = normalized.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      collected.push(normalized);
+    }
+  };
+
+  if (dnsNames) {
+    for (const dnm of dnsNames) {
+      addName(dnm?.name);
+    }
+  }
+  addName(legacyDnsName);
+  if (customSans) {
+    for (const san of customSans) {
+      // Ignore Google-managed Cloud SQL domains in customer-configured custom
+      // SANs so a rogue CUSTOMER_MANAGED_CAS_CA instance cannot claim another
+      // instance's write endpoint or Google-managed DNS name.
+      if (san && isGoogleManagedCloudSqlDomain(san)) {
+        continue;
+      }
+      addName(san);
+    }
+  }
+
+  return collected;
 }
 
 interface RequestBody {
@@ -254,6 +311,13 @@ export class SQLAdminFetcher {
       serverName = res.data.dnsName.replace(/\.$/, '');
     }
 
+    const connectSettings = res.data as ConnectSettingsWithCustomSans;
+    const authoritativeDnsNames = collectAuthoritativeDnsNames(
+      connectSettings.dnsNames,
+      connectSettings.dnsName,
+      connectSettings.customSubjectAlternativeNames
+    );
+
     return {
       ipAddresses,
       serverCaCert:
@@ -265,6 +329,7 @@ export class SQLAdminFetcher {
           : undefined,
       serverCaMode: res.data.serverCaMode || '',
       dnsName: serverName || '',
+      dnsNames: authoritativeDnsNames,
       databaseVersion: res.data.databaseVersion || undefined,
     };
   }

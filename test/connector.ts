@@ -27,6 +27,7 @@ import {CA_CERT, CLIENT_CERT, CLIENT_KEY} from './fixtures/certs';
 import {AuthTypes} from '../src/auth-types';
 import {SQLAdminFetcherOptions} from '../src/sqladmin-fetcher';
 import {SqlDataClientOptions} from '../src/sql-data-client';
+import {SocketOptions} from '../src/socket';
 
 t.test('Connector', async t => {
   setupCredentials(t); // setup google-auth credentials mocks
@@ -1610,5 +1611,266 @@ t.test(
         }
       );
     }
+  }
+);
+
+t.test(
+  'Connector getOptions with SQL_DATA enforces domain authorization',
+  async t => {
+    setupCredentials(t);
+
+    t.test('authorized domain succeeds and caches metadata', async t => {
+      let metadataCalls = 0;
+      let tunnelStarts = 0;
+      const {Connector} = t.mockRequire('../src/connector', {
+        '../src/parse-instance-connection-name': {
+          resolveInstanceName: async () => ({
+            projectId: 'my-project',
+            regionId: 'us-east1',
+            instanceId: 'my-instance',
+            domainName: 'write.cluster.global.sql-psc.goog',
+          }),
+        },
+        '../src/sqladmin-fetcher': {
+          SQLAdminFetcher: class {
+            getInstanceMetadata() {
+              metadataCalls++;
+              return Promise.resolve({
+                ipAddresses: {},
+                serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+                dnsName: 'write.cluster.global.sql-psc.goog',
+                dnsNames: ['write.cluster.global.sql-psc.goog'],
+              });
+            }
+          },
+        },
+        '../src/sql-data-client': {
+          SqlDataClient: class {
+            start() {
+              tunnelStarts++;
+              return Promise.resolve(54321);
+            }
+            close() {
+              return Promise.resolve();
+            }
+          },
+        },
+      });
+
+      const connector = new Connector();
+      await connector.getOptions({
+        ipType: IpAddressTypes.SQL_DATA,
+        instanceConnectionName: 'write.cluster.global.sql-psc.goog',
+      });
+      await connector.getOptions({
+        ipType: IpAddressTypes.SQL_DATA,
+        instanceConnectionName: 'write.cluster.global.sql-psc.goog',
+      });
+
+      t.equal(metadataCalls, 1, 'should cache authorized domain metadata');
+      t.equal(tunnelStarts, 2, 'should allow authorized SQL_DATA connections');
+      connector.close();
+    });
+
+    t.test(
+      'unauthorized domain is rejected before starting SqlDataClient',
+      async t => {
+        let tunnelStarts = 0;
+        const {Connector} = t.mockRequire('../src/connector', {
+          '../src/parse-instance-connection-name': {
+            resolveInstanceName: async () => ({
+              projectId: 'attacker-proj',
+              regionId: 'us-east1',
+              instanceId: 'rogue-inst',
+              domainName: 'write.victim.global.sql-psc.goog',
+            }),
+          },
+          '../src/sqladmin-fetcher': {
+            SQLAdminFetcher: class {
+              getInstanceMetadata() {
+                return Promise.resolve({
+                  ipAddresses: {},
+                  serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+                  dnsName: 'rogue.12345.us-east1.sql-psc.goog',
+                  dnsNames: ['rogue.12345.us-east1.sql-psc.goog'],
+                });
+              }
+            },
+          },
+          '../src/sql-data-client': {
+            SqlDataClient: class {
+              start() {
+                tunnelStarts++;
+                return Promise.resolve(54321);
+              }
+              close() {
+                return Promise.resolve();
+              }
+            },
+          },
+        });
+
+        const connector = new Connector();
+        await t.rejects(
+          async () => {
+            await connector.getOptions({
+              ipType: IpAddressTypes.SQL_DATA,
+              instanceConnectionName: 'write.victim.global.sql-psc.goog',
+            });
+          },
+          {
+            name: 'CloudSQLConnectorError',
+            code: 'EBADSQLADMINVERIFYCERT',
+          },
+          'should reject unauthorized domain before opening SQL_DATA tunnel'
+        );
+        t.equal(
+          tunnelStarts,
+          0,
+          'should never start SqlDataClient for unauthorized domain'
+        );
+        connector.close();
+      }
+    );
+  }
+);
+
+t.test(
+  'Connector deduplicates CN fallback warnings per (normalized domain, instance)',
+  async t => {
+    setupCredentials(t);
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    };
+    t.teardown(() => {
+      console.warn = origWarn;
+    });
+
+    const capturedCallbacks: Array<NonNullable<SocketOptions['onCnFallback']>> =
+      [];
+    const mockGetSocket = (opts: SocketOptions) => {
+      if (opts.onCnFallback) {
+        capturedCallbacks.push(opts.onCnFallback);
+      }
+      return {
+        once: () => {},
+        on: () => {},
+        destroy: () => {},
+      };
+    };
+
+    const mockParseInstanceConnectionName = {
+      ...t.mockRequire('../src/parse-instance-connection-name', {}),
+      resolveInstanceName: async (
+        _icn: string | undefined,
+        domainName: string | undefined
+      ) => ({
+        projectId: 'my-project',
+        regionId: 'us-east1',
+        instanceId: 'my-instance',
+        domainName,
+      }),
+    };
+
+    const {Connector} = t.mockRequire('../src/connector', {
+      '../src/parse-instance-connection-name': mockParseInstanceConnectionName,
+      '../src/sqladmin-fetcher': {
+        SQLAdminFetcher: class {
+          getInstanceMetadata() {
+            return Promise.resolve({
+              ipAddresses: {public: '127.0.0.1'},
+              serverCaCert: {
+                cert: CA_CERT,
+                expirationTime: '2033-01-06T10:00:00.232Z',
+              },
+              serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+              dnsName: 'inst.us-east1.sql.goog',
+              dnsNames: ['inst.us-east1.sql.goog'],
+            });
+          }
+          getEphemeralCertificate() {
+            return Promise.resolve({
+              cert: CLIENT_CERT,
+              expirationTime: '2033-01-06T10:00:00.232Z',
+            });
+          }
+        },
+      },
+      '../src/cloud-sql-instance': t.mockRequire('../src/cloud-sql-instance', {
+        '../src/parse-instance-connection-name':
+          mockParseInstanceConnectionName,
+        '../src/crypto': {
+          generateKeys: async () => ({
+            publicKey: '-----BEGIN PUBLIC KEY-----',
+            privateKey: CLIENT_KEY,
+          }),
+        },
+      }),
+      '../src/socket': {
+        ...t.mockRequire('../src/socket', {}),
+        getSocket: mockGetSocket,
+      },
+    });
+
+    const connector1 = new Connector();
+    const opts1 = await connector1.getOptions({
+      domainName: 'custom.example.com',
+      ipType: IpAddressTypes.PUBLIC,
+    });
+    opts1.stream();
+
+    t.equal(
+      capturedCallbacks.length,
+      1,
+      'should pass onCnFallback to getSocket'
+    );
+    capturedCallbacks[0](
+      'custom.example.com',
+      'my-project:us-east1:my-instance'
+    );
+    capturedCallbacks[0](
+      'CUSTOM.EXAMPLE.COM.',
+      'my-project:us-east1:my-instance'
+    );
+    capturedCallbacks[0](
+      'other.example.com',
+      'my-project:us-east1:my-instance'
+    );
+
+    t.equal(
+      warnings.length,
+      2,
+      'should deduplicate case/trailing-dot variants per Connector'
+    );
+    t.match(
+      warnings[0],
+      /Insecure DNS configuration for "custom\.example\.com"/
+    );
+    t.match(
+      warnings[1],
+      /Insecure DNS configuration for "other\.example\.com"/
+    );
+
+    // Separate Connector instance tracks its own deduplication set.
+    const connector2 = new Connector();
+    const opts2 = await connector2.getOptions({
+      domainName: 'custom.example.com',
+      ipType: IpAddressTypes.PUBLIC,
+    });
+    opts2.stream();
+    capturedCallbacks[1](
+      'custom.example.com',
+      'my-project:us-east1:my-instance'
+    );
+    t.equal(
+      warnings.length,
+      3,
+      'separate Connector instance should emit its own warning once'
+    );
+
+    connector1.close();
+    connector2.close();
   }
 );

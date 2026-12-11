@@ -29,12 +29,14 @@ interface IpAddress {
   ipAddress?: string | null;
 }
 interface SQLAdminClientGetResponse {
+  customSubjectAlternativeNames?: string[] | null;
   dnsName?: string;
-  dnsNames?: Schema$DnsNameMapping[];
+  dnsNames?: Schema$DnsNameMapping[] | null;
   ipAddresses?: IpAddress[];
   pscEnabled?: boolean;
   region?: string;
   serverCaCert?: {} | ReturnType<typeof serverCaCertResponse>;
+  serverCaMode?: string;
 }
 interface SQLAdminClientGenerateEphemeralCertResponse {
   ephemeralCert: void | {cert?: string};
@@ -213,10 +215,121 @@ t.test('getInstanceMetadata', async t => {
       },
       serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
       dnsName: 'abcde.12345.us-central1.sql.goog',
+      dnsNames: ['abcde.12345.us-central1.sql.goog'],
     },
     'should return expected instance metadata object'
   );
 });
+
+t.test(
+  'getInstanceMetadata collects authoritative dnsNames including legacy and custom SANs',
+  async t => {
+    const instanceConnectionInfo: InstanceConnectionInfo = {
+      projectId: 'my-project',
+      regionId: 'us-east1',
+      instanceId: 'my-instance',
+    };
+    mockSQLAdminGetInstanceMetadata(instanceConnectionInfo, {
+      dnsName: 'legacy.us-central1.sql.goog.',
+      dnsNames: [
+        {
+          name: 'abcde.12345.us-central1.sql.goog.',
+          connectionType: 'PRIVATE_SERVICE_CONNECT',
+          dnsScope: 'INSTANCE',
+        },
+        {
+          name: 'write.12345.us-central1.sql-psc.goog.',
+          connectionType: 'PRIVATE_SERVICE_CONNECT',
+          dnsScope: 'CLUSTER',
+        },
+        {
+          // Duplicate with different casing and no trailing dot
+          name: 'ABCDE.12345.us-central1.sql.goog',
+          connectionType: 'PRIVATE_SERVICE_CONNECT',
+          dnsScope: 'INSTANCE',
+        },
+        {
+          // Empty and root-only entries should be ignored
+          name: '.',
+          connectionType: 'PRIVATE_SERVICE_CONNECT',
+          dnsScope: 'INSTANCE',
+        },
+      ],
+      customSubjectAlternativeNames: [
+        'db.example-customer.com.',
+        'DB.EXAMPLE-CUSTOMER.COM',
+        'alt.example-customer.com',
+      ],
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+    });
+
+    const fetcher = new SQLAdminFetcher();
+    const instanceMetadata = await fetcher.getInstanceMetadata(
+      instanceConnectionInfo
+    );
+    t.same(
+      instanceMetadata.dnsNames,
+      [
+        'abcde.12345.us-central1.sql.goog',
+        'write.12345.us-central1.sql-psc.goog',
+        'legacy.us-central1.sql.goog',
+        'db.example-customer.com',
+        'alt.example-customer.com',
+      ],
+      'should collect deduplicated normalized authoritative DNS names'
+    );
+    t.equal(
+      instanceMetadata.serverCaMode,
+      'CUSTOMER_MANAGED_CAS_CA',
+      'should return serverCaMode'
+    );
+  }
+);
+
+t.test(
+  'getInstanceMetadata filters Google-managed Cloud SQL domains from customSubjectAlternativeNames',
+  async t => {
+    const instanceConnectionInfo: InstanceConnectionInfo = {
+      projectId: 'my-project',
+      regionId: 'us-east1',
+      instanceId: 'my-instance',
+    };
+    mockSQLAdminGetInstanceMetadata(instanceConnectionInfo, {
+      dnsName: 'legacy.us-central1.sql.goog.',
+      dnsNames: [
+        {
+          name: 'abcde.12345.us-central1.sql.goog.',
+          connectionType: 'PRIVATE_SERVICE_CONNECT',
+          dnsScope: 'INSTANCE',
+        },
+      ],
+      customSubjectAlternativeNames: [
+        'db.example-customer.com',
+        'write.victim-cluster.global.sql-psc.goog',
+        'victim.12345.us-central1.sql.goog.',
+        'PRIMARY.123456789.CLUSTER.GLOBAL.SQL-PSA.GOOG',
+        'victim.12345.us-central1.sql-psa-autopush.goog',
+        'not-a-google-domain.sql.goog.example.com',
+      ],
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+    });
+
+    const fetcher = new SQLAdminFetcher();
+    const instanceMetadata = await fetcher.getInstanceMetadata(
+      instanceConnectionInfo
+    );
+    t.same(
+      instanceMetadata.dnsNames,
+      [
+        'abcde.12345.us-central1.sql.goog',
+        'legacy.us-central1.sql.goog',
+        'db.example-customer.com',
+        'not-a-google-domain.sql.goog.example.com',
+      ],
+      'should exclude Google-managed Cloud SQL domains from customSubjectAlternativeNames'
+    );
+  }
+);
 
 t.test(
   'getInstanceMetadata PSC auto DNS prioritization and dot trimming',
