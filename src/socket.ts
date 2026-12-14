@@ -23,7 +23,9 @@ const CA_MODE_UNSPECIFIED = 'CA_MODE_UNSPECIFIED';
 // TODO: Remove this temporary pattern once ConnectSettings.dnsNames
 // includes SQL Server Enterprise Plus globalPrimaryDnsName in production.
 const SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN =
-  /^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.global\.sql-psa(?:-autopush)?\.goog$/;
+  /^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.global\.sql-psa(?:-autopush)?\.goog$/;
+const REGIONAL_CLOUD_SQL_DNS_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.sql(?:-psa|-psc)?(?:-autopush)?\.goog$/;
 // Matches Google-managed Cloud SQL DNS suffixes across prod and staging
 // environments (e.g., *.sql.goog, *.sql-psc.goog, *.global.sql-psc.goog,
 // *.sql-psa.goog, *.global.sql-psa.goog, *.sql-psa-autopush.goog).
@@ -133,7 +135,10 @@ export function isAuthorizedDomainName(
  */
 function isTemporarySqlServerGlobalPrimaryException(
   domainName: string,
-  databaseVersion?: string
+  databaseVersion: string | undefined,
+  instanceDnsNames: string[] | undefined,
+  instanceDnsName: string | undefined,
+  isCas: boolean
 ): boolean {
   if (
     !databaseVersion ||
@@ -141,11 +146,49 @@ function isTemporarySqlServerGlobalPrimaryException(
   ) {
     return false;
   }
-  const normalizedDomain = stripTrailingDot(domainName).toLowerCase();
+  const normalizedDomain = normalizeDnsName(domainName);
   if (!normalizedDomain) {
     return false;
   }
-  return SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN.test(normalizedDomain);
+  const match = SQL_SERVER_GLOBAL_PRIMARY_DNS_PATTERN.exec(normalizedDomain);
+  if (!match) {
+    return false;
+  }
+  const targetProjectLabel = match[1];
+
+  const candidates: string[] = [];
+  if (instanceDnsNames) {
+    for (const name of instanceDnsNames) {
+      if (name) {
+        candidates.push(name);
+      }
+    }
+  }
+  if (instanceDnsName) {
+    candidates.push(instanceDnsName);
+  }
+
+  let hasRegionalDnsName = false;
+  for (const candidate of candidates) {
+    const normalizedCandidate = normalizeDnsName(candidate);
+    if (!normalizedCandidate) {
+      continue;
+    }
+    const regionalMatch =
+      REGIONAL_CLOUD_SQL_DNS_PATTERN.exec(normalizedCandidate);
+    if (!regionalMatch || regionalMatch[2] === 'global') {
+      continue;
+    }
+    hasRegionalDnsName = true;
+    if (regionalMatch[1] === targetProjectLabel) {
+      return true;
+    }
+  }
+
+  if (hasRegionalDnsName) {
+    return false;
+  }
+  return !isCas;
 }
 
 /**
@@ -196,6 +239,7 @@ export function validateCertificate(
   onCnFallback?: (domainName: string, instanceConnectionName: string) => void
 ) {
   const warnCnFallback = onCnFallback ?? defaultWarnCnFallback;
+  const isCas = isCasManagedCertificate(serverCaMode);
   return (hostname: string, cert: tls.PeerCertificate): Error | undefined => {
     if (!cert) {
       return new CloudSQLConnectorError({
@@ -204,10 +248,11 @@ export function validateCertificate(
       });
     }
 
+    const icn =
+      `${instanceInfo.projectId}:${instanceInfo.regionId}:` +
+      `${instanceInfo.instanceId}`;
+
     if (instanceInfo.domainName) {
-      const icn =
-        `${instanceInfo.projectId}:${instanceInfo.regionId}:` +
-        `${instanceInfo.instanceId}`;
       const authorized = isAuthorizedDomainName(
         instanceInfo.domainName,
         instanceDnsNames,
@@ -217,13 +262,13 @@ export function validateCertificate(
         !authorized &&
         isTemporarySqlServerGlobalPrimaryException(
           instanceInfo.domainName,
-          databaseVersion
+          databaseVersion,
+          instanceDnsNames,
+          instanceDnsName,
+          isCas
         );
       if (!authorized && !tempSqlServerException) {
-        if (
-          isCasManagedCertificate(serverCaMode) ||
-          isGoogleManagedCloudSqlDomain(instanceInfo.domainName)
-        ) {
+        if (isCas || isGoogleManagedCloudSqlDomain(instanceInfo.domainName)) {
           return new CloudSQLConnectorError({
             message:
               `Configured domain name ${instanceInfo.domainName} is not ` +
@@ -241,11 +286,10 @@ export function validateCertificate(
       const expectedDomain = stripTrailingDot(instanceInfo.domainName);
       const err = tls.checkServerIdentity(expectedDomain, cert);
       if (err) {
-        // The temporary SQL Server globalPrimaryDnsName exception bypasses the
-        // Admin API dnsNames list, so it must require a strict SAN match and
-        // never fall back to Subject.CN (which could be satisfied by a rogue
-        // GOOGLE_MANAGED_INTERNAL_CA SQL Server instance after CNAME poisoning).
-        if (tempSqlServerException) {
+        // Require a strict SAN match without Subject.CN fallback for the
+        // temporary SQL Server globalPrimaryDnsName exception and for
+        // CAS-managed certificates.
+        if (tempSqlServerException || isCas) {
           return err;
         }
         const cnErr = checkCn(instanceInfo, cert);
@@ -261,6 +305,12 @@ export function validateCertificate(
       !instanceDnsName &&
       (!instanceDnsNames || instanceDnsNames.length === 0)
     ) {
+      if (isCas) {
+        return new CloudSQLConnectorError({
+          message: `Instance metadata has no DNS name for ${icn}`,
+          code: 'EBADSQLADMINVERIFYCERT',
+        });
+      }
       return checkCn(instanceInfo, cert);
     }
 
@@ -271,11 +321,20 @@ export function validateCertificate(
         ''
     );
     if (!expectedName) {
+      if (isCas) {
+        return new CloudSQLConnectorError({
+          message: `Instance metadata has no DNS name for ${icn}`,
+          code: 'EBADSQLADMINVERIFYCERT',
+        });
+      }
       return checkCn(instanceInfo, cert);
     }
 
     const err = tls.checkServerIdentity(expectedName, cert);
     if (err) {
+      if (isCas) {
+        return err;
+      }
       const cnErr = checkCn(instanceInfo, cert);
       if (cnErr) {
         return err;

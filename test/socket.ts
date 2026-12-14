@@ -407,11 +407,11 @@ t.test('validateCertificate domainName metadata authorization', async t => {
     },
     // TODO: Temporary SQL Server Enterprise Plus globalPrimaryDnsName exception cases.
     {
-      desc: 'SQL Server temporary exception allows globalPrimaryDnsName with empty dnsNames under CAS',
+      desc: 'SQL Server temporary exception allows globalPrimaryDnsName with matching project label under CAS',
       icn: 'myProject:myRegion:myInstance',
       domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
-      instanceDnsName: '',
-      instanceDnsNames: [],
+      instanceDnsName: 'abcde.3dsahufqb8jg4.us-central1.sql-psa.goog',
+      instanceDnsNames: ['abcde.3dsahufqb8jg4.us-central1.sql-psa.goog'],
       serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
       databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
       san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
@@ -422,19 +422,91 @@ t.test('validateCertificate domainName metadata authorization', async t => {
       icn: 'myProject:myRegion:myInstance',
       domainName:
         'PRIMARY.123456789.3DSAHUFQB8JG4.GLOBAL.SQL-PSA-AUTOPUSH.GOOG.',
-      instanceDnsName: '',
-      instanceDnsNames: [],
+      instanceDnsName: 'ABCDE.3DSAHUFQB8JG4.US-CENTRAL1.SQL-PSA-AUTOPUSH.GOOG.',
+      instanceDnsNames: [
+        'ABCDE.3DSAHUFQB8JG4.US-CENTRAL1.SQL-PSA-AUTOPUSH.GOOG.',
+      ],
       serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
       databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
       san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa-autopush.goog.',
       valid: true,
     },
     {
-      desc: 'SQL Server temporary exception still rejects mismatched server cert SAN',
+      desc: 'SQL Server temporary exception matches project label from instanceDnsName when instanceDnsNames has only custom names',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: 'abcde.3dsahufqb8jg4.us-central1.sql.goog',
+      instanceDnsNames: ['db.example.com'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: true,
+    },
+    {
+      desc: 'SQL Server temporary exception rejects mismatched project label under CAS',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: 'abcde.otherproj9999.us-central1.sql-psa.goog',
+      instanceDnsNames: ['abcde.otherproj9999.us-central1.sql-psa.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'SQL Server temporary exception rejects mismatched project label under GOOGLE_MANAGED_INTERNAL_CA',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: 'abcde.otherproj9999.us-central1.sql-psa.goog',
+      instanceDnsNames: ['abcde.otherproj9999.us-central1.sql-psa.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'SQL Server temporary exception rejects empty instanceDnsNames under CAS',
       icn: 'myProject:myRegion:myInstance',
       domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
       instanceDnsName: '',
       instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'SQL Server temporary exception allows empty instanceDnsNames under GOOGLE_MANAGED_INTERNAL_CA with matching SAN',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: '',
+      instanceDnsNames: [],
+      serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: true,
+    },
+    {
+      desc: 'SQL Server temporary exception rejects global-only instanceDnsNames under CAS',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: 'abcde.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsNames: ['abcde.3dsahufqb8jg4.global.sql-psa.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
+      san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
+      valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+    },
+    {
+      desc: 'SQL Server temporary exception still rejects mismatched server cert SAN',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
+      instanceDnsName: 'abcde.3dsahufqb8jg4.us-central1.sql-psa.goog',
+      instanceDnsNames: ['abcde.3dsahufqb8jg4.us-central1.sql-psa.goog'],
       serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
       databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
       san: 'primary.999999999.3dsahufqb8jg4.global.sql-psa.goog.',
@@ -457,8 +529,8 @@ t.test('validateCertificate domainName metadata authorization', async t => {
       desc: 'Postgres does not get SQL Server globalPrimaryDnsName exception',
       icn: 'myProject:myRegion:myInstance',
       domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
-      instanceDnsName: '',
-      instanceDnsNames: [],
+      instanceDnsName: 'abcde.3dsahufqb8jg4.us-central1.sql-psa.goog',
+      instanceDnsNames: ['abcde.3dsahufqb8jg4.us-central1.sql-psa.goog'],
       serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
       databaseVersion: 'POSTGRES_15',
       san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
@@ -469,8 +541,8 @@ t.test('validateCertificate domainName metadata authorization', async t => {
       desc: 'MySQL does not get SQL Server globalPrimaryDnsName exception',
       icn: 'myProject:myRegion:myInstance',
       domainName: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
-      instanceDnsName: '',
-      instanceDnsNames: [],
+      instanceDnsName: 'abcde.3dsahufqb8jg4.us-central1.sql-psa.goog',
+      instanceDnsNames: ['abcde.3dsahufqb8jg4.us-central1.sql-psa.goog'],
       serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
       databaseVersion: 'MYSQL_8_0',
       san: 'primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.',
@@ -481,8 +553,8 @@ t.test('validateCertificate domainName metadata authorization', async t => {
       desc: 'SQL Server subdomain spoof of globalPrimaryDnsName rejected under CAS',
       icn: 'myProject:myRegion:myInstance',
       domainName: 'evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
-      instanceDnsName: '',
-      instanceDnsNames: [],
+      instanceDnsName: 'abcde.3dsahufqb8jg4.us-central1.sql-psa.goog',
+      instanceDnsNames: ['abcde.3dsahufqb8jg4.us-central1.sql-psa.goog'],
       serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
       databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
       san: 'evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog',
@@ -536,6 +608,29 @@ t.test('validateCertificate domainName metadata authorization', async t => {
       valid: false,
       expectedCode: 'ERR_TLS_CERT_ALTNAME_INVALID',
     },
+    {
+      desc: 'authorized domainName skips CN fallback on SAN mismatch under GOOGLE_MANAGED_CAS_CA',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'other.12345.us-central1.sql.goog',
+      cn: 'myProject:myInstance',
+      valid: false,
+      expectedCode: 'ERR_TLS_CERT_ALTNAME_INVALID',
+    },
+    {
+      desc: 'authorized domainName skips CN fallback when SAN is missing under CUSTOMER_MANAGED_CAS_CA',
+      icn: 'myProject:myRegion:myInstance',
+      domainName: 'db.example.com',
+      instanceDnsName: '',
+      instanceDnsNames: ['db.example.com'],
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+      cn: 'myProject:myInstance',
+      valid: false,
+      expectedCode: 'ERR_TLS_CERT_ALTNAME_INVALID',
+    },
   ];
 
   await Promise.all(
@@ -569,6 +664,74 @@ t.test('validateCertificate domainName metadata authorization', async t => {
       })
     )
   );
+});
+
+t.test('validateCertificate skips CN fallback for CAS on ICN path', async t => {
+  const tcs = [
+    {
+      desc: 'rejects SAN mismatch without falling back to matching CN',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverName: 'abcde.12345.us-central1.sql.goog',
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      san: 'other.12345.us-central1.sql.goog',
+      cn: 'myProject:myInstance',
+      expectedCode: 'ERR_TLS_CERT_ALTNAME_INVALID',
+    },
+    {
+      desc: 'rejects missing SAN without falling back to matching CN',
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      instanceDnsNames: ['abcde.12345.us-central1.sql.goog'],
+      serverName: 'abcde.12345.us-central1.sql.goog',
+      serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',
+      cn: 'myProject:myInstance',
+      expectedCode: 'ERR_TLS_CERT_ALTNAME_INVALID',
+    },
+    {
+      desc: 'rejects empty instanceDnsName and instanceDnsNames without CN fallback',
+      instanceDnsName: '',
+      instanceDnsNames: [] as string[],
+      serverName: '',
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      cn: 'myProject:myInstance',
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+      expectedMessage:
+        /Instance metadata has no DNS name for myProject:myRegion:myInstance/,
+    },
+    {
+      desc: 'rejects empty expectedName after stripping trailing dot without CN fallback',
+      instanceDnsName: '',
+      instanceDnsNames: ['.'],
+      serverName: '',
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+      cn: 'myProject:myInstance',
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
+      expectedMessage:
+        /Instance metadata has no DNS name for myProject:myRegion:myInstance/,
+    },
+  ];
+
+  for (const tc of tcs) {
+    const cert = {
+      subject: {CN: tc.cn},
+      subjectaltname: tc.san ? 'DNS:' + tc.san : undefined,
+    } as tls.PeerCertificate;
+    const instanceInfo = parseInstanceConnectionName(
+      'myProject:myRegion:myInstance'
+    );
+    const err = validateCertificate(
+      instanceInfo,
+      tc.instanceDnsName,
+      tc.serverName,
+      tc.instanceDnsNames,
+      tc.serverCaMode
+    )(tc.serverName, cert);
+    t.ok(err, tc.desc);
+    t.match(err, {code: tc.expectedCode}, tc.desc);
+    if (tc.expectedMessage) {
+      t.match(err, {message: tc.expectedMessage}, tc.desc);
+    }
+  }
 });
 
 t.test('validateCertificate CN fallback warning', async t => {
