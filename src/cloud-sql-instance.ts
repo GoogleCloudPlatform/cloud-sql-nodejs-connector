@@ -195,6 +195,7 @@ export class CloudSQLInstance {
   public serverCaCert?: SslCert;
   public serverCaMode = '';
   public dnsName = '';
+  public dnsNames: string[] = [];
 
   constructor({
     options,
@@ -409,8 +410,9 @@ export class CloudSQLInstance {
     }
 
     const serverCaCert = metadata.serverCaCert;
-    this.serverCaMode = metadata.serverCaMode;
-    this.dnsName = metadata.dnsName;
+    this.serverCaMode = metadata.serverCaMode || '';
+    this.dnsName = metadata.dnsName || '';
+    this.dnsNames = metadata.dnsNames || [];
 
     const currentValues = {
       ephemeralCert: this.ephemeralCert,
@@ -661,6 +663,9 @@ export class CloudSQLInstance {
       instanceInfo: this.instanceInfo,
       serverName: this.instanceInfo.domainName || metadata.dnsName || '',
       instanceDnsName: metadata.dnsName || '',
+      instanceDnsNames: metadata.dnsNames,
+      serverCaMode: metadata.serverCaMode || '',
+      databaseVersion: metadata.databaseVersion,
       ephemeralCert,
       privateKey,
       serverCaCert,

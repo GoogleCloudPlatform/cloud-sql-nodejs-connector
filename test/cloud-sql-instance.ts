@@ -1183,7 +1183,7 @@ t.test('CloudSQLInstance', async t => {
             resolveARecord: async (name: string) => resolveARecordImpl(name),
             resolveTxtRecord: async () => ['my-project:us-east1:my-instance'],
             resolveCnameRecord: async () => {
-              throw new Error('no cname');
+              throw Object.assign(new Error('no cname'), {code: 'ENODATA'});
             },
           },
         }
@@ -1442,7 +1442,7 @@ t.test('CloudSQLInstance', async t => {
             resolveARecord: async () => ['10.0.0.1'],
             resolveTxtRecord: async () => ['my-project:us-east1:my-instance'],
             resolveCnameRecord: async () => {
-              throw new Error('no cname');
+              throw Object.assign(new Error('no cname'), {code: 'ENODATA'});
             },
           },
         }

@@ -108,8 +108,11 @@ export async function resolveInstanceName(
   }
 }
 
+// Anchored and restricted to valid GCP project, region, and instance identifier
+// characters (including domain-scoped project IDs such as
+// "google.com:PROJECT").
 const connectionNameRegex =
-  /^(?<projectId>[^:]+(:[^:]+)?):(?<regionId>[^:]+):(?<instanceId>[^:]+)$/;
+  /^(?<projectId>(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*:)?[a-zA-Z0-9_-]+):(?<regionId>[a-zA-Z0-9_-]+):(?<instanceId>[a-zA-Z0-9_-]+)$/;
 
 // The domain name pattern in accordance with RFC 1035, RFC 1123 and RFC 2181.
 // From Go Connector:
@@ -141,7 +144,6 @@ export async function resolveDomainName(
   fetcher?: DNSFetcher
 ): Promise<InstanceConnectionInfo> {
   let current = name;
-  let txtErr: Error | undefined;
 
   for (let depth = 0; depth < 10; depth++) {
     const dnsInfo = parseInstanceDNSName(current);
@@ -161,42 +163,92 @@ export async function resolveDomainName(
       return info;
     }
 
+    // Check CNAME before TXT so CNAME records take precedence at the same owner name.
+    let cnameErr: Error | undefined;
+    let cnameVal = '';
     try {
-      const records = await resolveTxtRecord(current);
-      for (const record of records) {
-        if (isInstanceConnectionName(record)) {
-          const info = parseInstanceConnectionName(record);
-          info.domainName = name;
-          return info;
-        }
-      }
-      txtErr = new CloudSQLConnectorError({
-        message: `No valid TXT records found for ${current}`,
-        code: 'ENOPPSCVALIDTXT',
-      });
+      cnameVal = await resolveCnameRecord(current);
     } catch (e) {
-      txtErr = e as Error;
+      cnameErr = e as Error;
     }
 
-    try {
-      let cnameVal = await resolveCnameRecord(current);
+    if (!cnameErr) {
       if (cnameVal.endsWith('.')) {
         cnameVal = cnameVal.slice(0, -1);
       }
-      if (cnameVal === current) {
-        throw new Error('CNAME record loop detected or record not found');
+      cnameVal = cnameVal.toLowerCase();
+      if (cnameVal === current.replace(/\.$/, '').toLowerCase()) {
+        throw new CloudSQLConnectorError({
+          message: `No DNS record found for ${name}, lookup of ${current}. Lookup CNAME error: CNAME record loop detected or record not found`,
+          code: 'EDOMAINNAMELOOKUPFAILED',
+        });
       }
       if (!isValidDomainName(cnameVal)) {
-        throw new Error(`Invalid format for CNAME record: ${cnameVal}`);
+        throw new CloudSQLConnectorError({
+          message: `No DNS record found for ${name}, lookup of ${current}. Lookup CNAME error: Invalid format for CNAME record: ${cnameVal}`,
+          code: 'EDOMAINNAMELOOKUPFAILED',
+        });
       }
       current = cnameVal;
-    } catch (cnameErr) {
+      continue;
+    }
+
+    const code = (cnameErr as NodeJS.ErrnoException).code;
+    if (code !== 'ENODATA' && code !== 'ENOTFOUND') {
       throw new CloudSQLConnectorError({
-        message: `No DNS record found for ${name}, lookup of ${current}. Lookup TXT error: ${txtErr?.message} Lookup CNAME error: ${(cnameErr as Error).message}`,
+        message: `No DNS record found for ${name}, lookup of ${current}. Lookup CNAME error: ${cnameErr.message}`,
         code: 'EDOMAINNAMELOOKUPFAILED',
-        errors: [txtErr!, cnameErr as Error],
+        errors: [cnameErr],
       });
     }
+
+    let records: string[];
+    try {
+      records = await resolveTxtRecord(current);
+    } catch (e) {
+      const txtErr = e as Error;
+      throw new CloudSQLConnectorError({
+        message: `No DNS record found for ${name}, lookup of ${current}. Lookup TXT error: ${txtErr.message} Lookup CNAME error: ${cnameErr.message}`,
+        code: 'EDOMAINNAMELOOKUPFAILED',
+        errors: [txtErr, cnameErr],
+      });
+    }
+
+    // Collect distinct valid Cloud SQL instance connection names from TXT
+    // records and reject if more than one distinct instance is returned.
+    // Non-ICN TXT records (such as SPF or domain verification records) are ignored.
+    const validByKey = new Map<string, InstanceConnectionInfo>();
+    for (const record of records) {
+      if (isInstanceConnectionName(record)) {
+        const info = parseInstanceConnectionName(record);
+        const key = `${info.projectId}:${info.regionId}:${info.instanceId}`;
+        if (!validByKey.has(key)) {
+          info.domainName = name;
+          validByKey.set(key, info);
+        }
+      }
+    }
+
+    if (validByKey.size === 1) {
+      return validByKey.values().next().value!;
+    }
+
+    if (validByKey.size > 1) {
+      throw new CloudSQLConnectorError({
+        message: `Multiple valid Cloud SQL instance connection names found in TXT records for ${current}`,
+        code: 'EDOMAINNAMELOOKUPFAILED',
+      });
+    }
+
+    const txtErr = new CloudSQLConnectorError({
+      message: `No valid TXT records found for ${current}`,
+      code: 'ENOPPSCVALIDTXT',
+    });
+    throw new CloudSQLConnectorError({
+      message: `No DNS record found for ${name}, lookup of ${current}. Lookup TXT error: ${txtErr.message} Lookup CNAME error: ${cnameErr.message}`,
+      code: 'EDOMAINNAMELOOKUPFAILED',
+      errors: [txtErr, cnameErr],
+    });
   }
 
   throw new CloudSQLConnectorError({

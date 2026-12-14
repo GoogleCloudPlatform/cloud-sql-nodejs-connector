@@ -18,7 +18,12 @@ import {TLSSocket} from 'node:tls';
 import {promisify} from 'node:util';
 import {AuthClient, GoogleAuth} from 'google-auth-library';
 import {CloudSQLInstance} from './cloud-sql-instance';
-import {getSocket} from './socket';
+import {
+  formatCnFallbackWarning,
+  getSocket,
+  isAuthorizedDomainName,
+  normalizeDnsName,
+} from './socket';
 import {IpAddressTypes} from './ip-addresses';
 import {AuthTypes} from './auth-types';
 import {SQLAdminFetcher} from './sqladmin-fetcher';
@@ -217,6 +222,14 @@ export interface ConnectorOptions {
   resourceExhaustedCooldownPeriod?: number;
 }
 
+const SQL_DATA_DOMAIN_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedAuthoritativeDnsNames {
+  dnsNames: string[];
+  dnsName: string;
+  expiry: number;
+}
+
 // The Connector class is the main public API to interact
 // with the Cloud SQL Node.js Connector.
 export class Connector {
@@ -233,6 +246,11 @@ export class Connector {
   private readonly sqlDataTunnels = new Map<string, SqlDataClient>();
   private readonly sqlDataStates = new Map<string, SqlDataState>();
   private readonly sqlDataFallbackIpTypes = new Map<string, IpAddressTypes>();
+  private readonly sqlDataDnsNamesCache = new Map<
+    string,
+    CachedAuthoritativeDnsNames
+  >();
+  private readonly warnedCnFallbackKeys = new Set<string>();
 
   constructor(opts: ConnectorOptions = {}) {
     this.sqlAdminFetcher = new SQLAdminFetcher({
@@ -311,6 +329,9 @@ export class Connector {
     };
 
     if (ipType === IpAddressTypes.SQL_DATA) {
+      if (instanceInfo.domainName) {
+        await this.verifySqlDataDomainName(instanceInfo);
+      }
       if (resolvedOpts.domainName) {
         await instances.loadInstance(resolvedOpts);
       }
@@ -327,6 +348,51 @@ export class Connector {
     return {
       stream: () => this.createDirectSocket(instances, resolvedOpts),
     };
+  }
+
+  private async verifySqlDataDomainName(
+    instanceInfo: InstanceConnectionInfo
+  ): Promise<void> {
+    if (!instanceInfo.domainName) {
+      return;
+    }
+    const connectionName = `${instanceInfo.projectId}:${instanceInfo.regionId}:${instanceInfo.instanceId}`;
+    const now = Date.now();
+    const cached = this.sqlDataDnsNamesCache.get(connectionName);
+    if (
+      cached &&
+      now < cached.expiry &&
+      isAuthorizedDomainName(
+        instanceInfo.domainName,
+        cached.dnsNames,
+        cached.dnsName
+      )
+    ) {
+      return;
+    }
+
+    const metadata =
+      await this.sqlAdminFetcher.getInstanceMetadata(instanceInfo);
+    if (
+      !isAuthorizedDomainName(
+        instanceInfo.domainName,
+        metadata.dnsNames,
+        metadata.dnsName
+      )
+    ) {
+      throw new CloudSQLConnectorError({
+        message:
+          `Configured domain name ${instanceInfo.domainName} is not ` +
+          `listed in the instance metadata for ${connectionName}`,
+        code: 'EBADSQLADMINVERIFYCERT',
+      });
+    }
+
+    this.sqlDataDnsNamesCache.set(connectionName, {
+      dnsNames: metadata.dnsNames || [],
+      dnsName: metadata.dnsName || '',
+      expiry: Date.now() + SQL_DATA_DOMAIN_CACHE_TTL_MS,
+    });
   }
 
   private async getFallbackIpType(
@@ -358,7 +424,10 @@ export class Connector {
       port,
       privateKey,
       serverCaCert,
+      serverCaMode,
       dnsName,
+      dnsNames,
+      databaseVersion,
     } = cloudSqlInstance;
 
     if (
@@ -376,8 +445,13 @@ export class Connector {
         port,
         privateKey,
         serverCaCert,
+        serverCaMode,
         instanceDnsName: dnsName,
+        instanceDnsNames: dnsNames,
         serverName: instanceInfo.domainName || dnsName, // use the configured domain name, or the instance dnsName.
+        databaseVersion,
+        onCnFallback: (domainName, icn) =>
+          this.warnCnFallbackOnce(domainName, icn),
       });
       tlsSocket.once('error', () => {
         cloudSqlInstance.forceRefresh();
@@ -395,6 +469,18 @@ export class Connector {
       message: 'Invalid Cloud SQL Instance info',
       code: 'EBADINSTANCEINFO',
     });
+  }
+
+  private warnCnFallbackOnce(
+    domainName: string,
+    instanceConnectionName: string
+  ): void {
+    const key = `${normalizeDnsName(domainName)}\0${instanceConnectionName}`;
+    if (this.warnedCnFallbackKeys.has(key)) {
+      return;
+    }
+    this.warnedCnFallbackKeys.add(key);
+    console.warn(formatCnFallbackWarning(domainName, instanceConnectionName));
   }
 
   private async developerEditionOptions(
@@ -604,5 +690,6 @@ export class Connector {
     for (const tunnel of this.sqlDataTunnels.values()) {
       tunnel.close();
     }
+    this.sqlDataDnsNamesCache.clear();
   }
 }
