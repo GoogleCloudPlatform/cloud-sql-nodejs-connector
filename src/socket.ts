@@ -191,53 +191,48 @@ function isTemporarySqlServerGlobalPrimaryException(
   return !isCas;
 }
 
+export type ValidateCertificateOptions = Pick<
+  SocketOptions,
+  | 'instanceInfo'
+  | 'instanceDnsName'
+  | 'serverName'
+  | 'instanceDnsNames'
+  | 'serverCaMode'
+  | 'databaseVersion'
+  | 'onCnFallback'
+>;
+
 /**
- * validateCertificate implements custom TLS verification logic to gracefully and securely
- * handle deviations from standard TLS hostname verification in existing Cloud SQL instance server
- * certificates.
+ * Returns a TLS `checkServerIdentity` callback implementing Cloud SQL server
+ * certificate hostname verification after the TLS library validates the CA.
  *
- *
- * @param instanceInfo the instance connection name
- * @param instanceDnsName the instance's primary DNS name according to instance metadata
- * @param serverName the dns name from the connector configuration or instance metadata
- * @param instanceDnsNames all authoritative DNS names from instance metadata
- * @param serverCaMode the instance's server CA mode from instance metadata
- *
- * This is run AFTER the NodeJS TLS library has validated the CA for the
- * server certificate.
- *
- * <p>This is the verification algorithm:
+ * @param options certificate validation options
  *
  * <ol>
- *   <li>Verify the server cert CA, using the CA certs from the instance metadata. Reject the
- *       certificate if the CA is invalid.
- *   <li>If the connector was configured with a domain name, verify that the domain name appears
- *       in the resolved target instance's authoritative metadata DNS names (from dnsNames,
- *       legacy dnsName, or customSubjectAlternativeNames).
+ *   <li>If configured with `instanceInfo.domainName`, check that it appears in
+ *       the instance's metadata DNS names (or matches the temporary SQL Server
+ *       global primary exception).
  *       <ul>
- *         <li>If authorized, check that the server cert contains a SubjectAlternativeName matching
- *             the configured domain name (falling back to Subject.CN if not yet rotated).
- *         <li>If not authorized on a CAS-managed instance, or if the configured domain name
- *             is a Google-managed Cloud SQL domain (*.sql*.goog), reject the certificate
- *             immediately regardless of serverCaMode.
- *         <li>If not authorized on a legacy GOOGLE_MANAGED_INTERNAL_CA instance (per-instance CA)
- *             for a customer-managed custom domain, skip SAN matching and fall back strictly
- *             to checking Subject.CN.
+ *         <li>If listed, verify a matching SAN, falling back to Subject.CN only
+ *             for non-CAS certificates when the temporary exception does not apply.
+ *         <li>If unlisted, reject immediately for CAS-managed certificates or
+ *             Google-managed Cloud SQL domains (`*.sql*.goog`); otherwise verify
+ *             Subject.CN for non-CAS certificates.
  *       </ul>
- *   <li>Otherwise, if the instance metadata contains a DNS name, check that the server cert
- *       contains a SubjectAlternativeName matching that DNS name, falling back to Subject.CN
- *       if Subject.CN is present and matches the instance connection name.
+ *   <li>Otherwise, verify a SAN matching the instance's DNS name, falling back
+ *       to Subject.CN only for non-CAS certificates (rejecting CAS-managed
+ *       certificates when no metadata DNS name is present).
  * </ol>
  */
-export function validateCertificate(
-  instanceInfo: InstanceConnectionInfo,
-  instanceDnsName: string,
-  serverName: string,
-  instanceDnsNames?: string[],
-  serverCaMode?: string,
-  databaseVersion?: string,
-  onCnFallback?: (domainName: string, instanceConnectionName: string) => void
-) {
+export function validateCertificate({
+  instanceInfo,
+  instanceDnsName,
+  serverName,
+  instanceDnsNames,
+  serverCaMode,
+  databaseVersion,
+  onCnFallback,
+}: ValidateCertificateOptions) {
   const warnCnFallback = onCnFallback ?? defaultWarnCnFallback;
   const isCas = isCasManagedCertificate(serverCaMode);
   return (hostname: string, cert: tls.PeerCertificate): Error | undefined => {
@@ -393,15 +388,15 @@ export function getSocket(
     }),
     // This checks the provided serverName against the server certificate. It
     // is called after the TLS CA chain is validated.
-    checkServerIdentity: validateCertificate(
+    checkServerIdentity: validateCertificate({
       instanceInfo,
       instanceDnsName,
       serverName,
       instanceDnsNames,
       serverCaMode,
       databaseVersion,
-      onCnFallback
-    ),
+      onCnFallback,
+    }),
   };
   const tlsSocket = tls.connect(socketOpts, onSecureConnect);
   tlsSocket.setKeepAlive(true, DEFAULT_KEEP_ALIVE_DELAY_MS);

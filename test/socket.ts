@@ -68,15 +68,15 @@ t.test('getSocket', async t => {
 
 t.test('validateCertificate no cert', async t => {
   t.match(
-    validateCertificate(
-      {
+    validateCertificate({
+      instanceInfo: {
         projectId: 'my-project',
         regionId: 'region-id',
         instanceId: 'my-instance',
       },
-      null,
-      'abcde.12345.us-central1.sql.goog'
-    )('hostname', {} as tls.PeerCertificate),
+      instanceDnsName: '',
+      serverName: 'abcde.12345.us-central1.sql.goog',
+    })('hostname', {} as tls.PeerCertificate),
     {
       code: 'ENOSQLADMINVERIFYCERT',
     },
@@ -91,15 +91,15 @@ t.test('validateCertificate mismatch', async t => {
     },
   } as tls.PeerCertificate;
   t.match(
-    validateCertificate(
-      {
+    validateCertificate({
+      instanceInfo: {
         projectId: 'my-project',
         regionId: 'region-id',
         instanceId: 'my-instance',
       },
-      null,
-      'abcde.12345.us-central1.sql.goog'
-    )('hostname', cert),
+      instanceDnsName: '',
+      serverName: 'abcde.12345.us-central1.sql.goog',
+    })('hostname', cert),
     {
       code: 'EBADSQLADMINVERIFYCERT',
     },
@@ -112,15 +112,16 @@ t.test('validateCertificate mismatch CAS CA', async t => {
     subjectaltname: 'DNS:abcde.12345.us-central1.sql.goog',
   } as tls.PeerCertificate;
   t.match(
-    validateCertificate(
-      {
+    validateCertificate({
+      instanceInfo: {
         projectId: 'my-project',
         regionId: 'region-id',
         instanceId: 'my-instance',
       },
-      'GOOGLE_MANAGED_CAS_CA',
-      'bad.dns.us-central1.sql.goog'
-    )('hostname', cert),
+      instanceDnsName: 'bad.dns.us-central1.sql.goog',
+      serverName: 'bad.dns.us-central1.sql.goog',
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+    })('hostname', cert),
     {
       message:
         "Hostname/IP does not match certificate's altnames: Host: bad.dns.us-central1.sql.goog. is not in the cert's altnames: DNS:abcde.12345.us-central1.sql.goog",
@@ -135,15 +136,16 @@ t.test('validateCertificate valid CAS CA', async t => {
     subjectaltname: 'DNS:abcde.12345.us-central1.sql.goog',
   } as tls.PeerCertificate;
   t.match(
-    validateCertificate(
-      {
+    validateCertificate({
+      instanceInfo: {
         projectId: 'my-project',
         regionId: 'region-id',
         instanceId: 'my-instance',
       },
-      'GOOGLE_MANAGED_CAS_CA',
-      'abcde.12345.us-central1.sql.goog'
-    )('hostname', cert),
+      instanceDnsName: 'abcde.12345.us-central1.sql.goog',
+      serverName: 'abcde.12345.us-central1.sql.goog',
+      serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+    })('hostname', cert),
     undefined,
     'DNS name matches SAN in cert'
   );
@@ -240,11 +242,11 @@ function runCertificateNameTest(t, tc) {
 
   const instanceInfo = parseInstanceConnectionName(tc.icn);
 
-  const err = validateCertificate(
+  const err = validateCertificate({
     instanceInfo,
-    tc.serverName || '',
-    tc.serverName || ''
-  )(tc.serverName, cert);
+    instanceDnsName: tc.serverName || '',
+    serverName: tc.serverName || '',
+  })(tc.serverName, cert);
 
   if (tc.valid) {
     t.match(err, undefined, 'want no error');
@@ -644,14 +646,14 @@ t.test('validateCertificate domainName metadata authorization', async t => {
         const instanceInfo = parseInstanceConnectionName(tc.icn);
         instanceInfo.domainName = tc.domainName;
 
-        const err = validateCertificate(
+        const err = validateCertificate({
           instanceInfo,
-          tc.instanceDnsName,
-          tc.domainName,
-          tc.instanceDnsNames,
-          tc.serverCaMode,
-          tc.databaseVersion
-        )(tc.domainName, cert);
+          instanceDnsName: tc.instanceDnsName,
+          serverName: tc.domainName,
+          instanceDnsNames: tc.instanceDnsNames,
+          serverCaMode: tc.serverCaMode,
+          databaseVersion: tc.databaseVersion,
+        })(tc.domainName, cert);
 
         if (tc.valid) {
           t.equal(err, undefined, 'want no error');
@@ -719,13 +721,13 @@ t.test('validateCertificate skips CN fallback for CAS on ICN path', async t => {
     const instanceInfo = parseInstanceConnectionName(
       'myProject:myRegion:myInstance'
     );
-    const err = validateCertificate(
+    const err = validateCertificate({
       instanceInfo,
-      tc.instanceDnsName,
-      tc.serverName,
-      tc.instanceDnsNames,
-      tc.serverCaMode
-    )(tc.serverName, cert);
+      instanceDnsName: tc.instanceDnsName,
+      serverName: tc.serverName,
+      instanceDnsNames: tc.instanceDnsNames,
+      serverCaMode: tc.serverCaMode,
+    })(tc.serverName, cert);
     t.ok(err, tc.desc);
     t.match(err, {code: tc.expectedCode}, tc.desc);
     if (tc.expectedMessage) {
@@ -746,6 +748,7 @@ t.test('validateCertificate CN fallback warning', async t => {
     san?: string;
     cn?: string;
     valid: boolean;
+    expectedCode?: string;
     wantWarn: boolean;
   }
 
@@ -804,6 +807,7 @@ t.test('validateCertificate CN fallback warning', async t => {
       san: 'custom.example.com',
       cn: 'myProject:myInstance',
       valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
       wantWarn: false,
     },
     {
@@ -815,6 +819,7 @@ t.test('validateCertificate CN fallback warning', async t => {
       serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
       cn: 'myProject:myInstance',
       valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
       wantWarn: false,
     },
     {
@@ -827,6 +832,7 @@ t.test('validateCertificate CN fallback warning', async t => {
       databaseVersion: 'SQLSERVER_2022_ENTERPRISE',
       cn: 'myProject:myInstance',
       valid: false,
+      expectedCode: 'ERR_TLS_CERT_ALTNAME_INVALID',
       wantWarn: false,
     },
     {
@@ -838,6 +844,7 @@ t.test('validateCertificate CN fallback warning', async t => {
       serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
       cn: 'otherProject:otherInstance',
       valid: false,
+      expectedCode: 'EBADSQLADMINVERIFYCERT',
       wantWarn: false,
     },
   ];
@@ -856,20 +863,21 @@ t.test('validateCertificate CN fallback warning', async t => {
         }
 
         const warnings: Array<{domain: string; icn: string}> = [];
-        const err = validateCertificate(
+        const err = validateCertificate({
           instanceInfo,
-          tc.instanceDnsName,
-          tc.domainName || tc.instanceDnsName,
-          tc.instanceDnsNames,
-          tc.serverCaMode,
-          tc.databaseVersion,
-          (domain, icn) => warnings.push({domain, icn})
-        )(tc.domainName || tc.instanceDnsName, cert);
+          instanceDnsName: tc.instanceDnsName,
+          serverName: tc.domainName || tc.instanceDnsName,
+          instanceDnsNames: tc.instanceDnsNames,
+          serverCaMode: tc.serverCaMode,
+          databaseVersion: tc.databaseVersion,
+          onCnFallback: (domain, icn) => warnings.push({domain, icn}),
+        })(tc.domainName || tc.instanceDnsName, cert);
 
         if (tc.valid) {
           t.equal(err, undefined, 'want no error');
         } else {
           t.ok(err, 'want error');
+          t.match(err, {code: tc.expectedCode});
         }
 
         if (tc.wantWarn) {
