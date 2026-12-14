@@ -167,20 +167,19 @@ export async function resolveDomainName(
     // Check CNAME before TXT so a forged TXT record at a CNAME owner name
     // cannot preempt CNAME -> ResolveConnectSettings resolution.
     let cnameErr: Error | undefined;
-    let cnameFound = false;
     let cnameVal = '';
     try {
       cnameVal = await resolveCnameRecord(current);
-      cnameFound = true;
     } catch (e) {
       cnameErr = e as Error;
     }
 
-    if (cnameFound) {
+    if (!cnameErr) {
       if (cnameVal.endsWith('.')) {
         cnameVal = cnameVal.slice(0, -1);
       }
-      if (cnameVal === current.replace(/\.$/, '')) {
+      cnameVal = cnameVal.toLowerCase();
+      if (cnameVal === current.replace(/\.$/, '').toLowerCase()) {
         throw new CloudSQLConnectorError({
           message: `No DNS record found for ${name}, lookup of ${current}. Lookup CNAME error: CNAME record loop detected or record not found`,
           code: 'EDOMAINNAMELOOKUPFAILED',
@@ -196,15 +195,24 @@ export async function resolveDomainName(
       continue;
     }
 
+    const code = (cnameErr as NodeJS.ErrnoException).code;
+    if (code !== 'ENODATA' && code !== 'ENOTFOUND') {
+      throw new CloudSQLConnectorError({
+        message: `No DNS record found for ${name}, lookup of ${current}. Lookup CNAME error: ${cnameErr.message}`,
+        code: 'EDOMAINNAMELOOKUPFAILED',
+        errors: [cnameErr],
+      });
+    }
+
     let records: string[];
     try {
       records = await resolveTxtRecord(current);
     } catch (e) {
       const txtErr = e as Error;
       throw new CloudSQLConnectorError({
-        message: `No DNS record found for ${name}, lookup of ${current}. Lookup TXT error: ${txtErr.message} Lookup CNAME error: ${cnameErr?.message}`,
+        message: `No DNS record found for ${name}, lookup of ${current}. Lookup TXT error: ${txtErr.message} Lookup CNAME error: ${cnameErr.message}`,
         code: 'EDOMAINNAMELOOKUPFAILED',
-        errors: [txtErr, cnameErr!],
+        errors: [txtErr, cnameErr],
       });
     }
 
@@ -239,9 +247,9 @@ export async function resolveDomainName(
       code: 'ENOPPSCVALIDTXT',
     });
     throw new CloudSQLConnectorError({
-      message: `No DNS record found for ${name}, lookup of ${current}. Lookup TXT error: ${txtErr.message} Lookup CNAME error: ${cnameErr?.message}`,
+      message: `No DNS record found for ${name}, lookup of ${current}. Lookup TXT error: ${txtErr.message} Lookup CNAME error: ${cnameErr.message}`,
       code: 'EDOMAINNAMELOOKUPFAILED',
-      errors: [txtErr, cnameErr!],
+      errors: [txtErr, cnameErr],
     });
   }
 

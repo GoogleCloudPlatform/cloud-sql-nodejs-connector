@@ -565,7 +565,7 @@ function setupConnectorModule(t) {
           return [response.resolveTxtResponse];
         },
         async resolveCnameRecord(): Promise<string> {
-          throw new Error('CNAME not mocked');
+          throw Object.assign(new Error('CNAME not mocked'), {code: 'ENODATA'});
         },
       },
     }),
@@ -574,7 +574,7 @@ function setupConnectorModule(t) {
         return [response.resolveTxtResponse];
       },
       async resolveCnameRecord(): Promise<string> {
-        throw new Error('CNAME not mocked');
+        throw Object.assign(new Error('CNAME not mocked'), {code: 'ENODATA'});
       },
     },
   });

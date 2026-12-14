@@ -53,6 +53,8 @@ t.test('lookup dns with mock responses', async t => {
         resolveCname: (name, callback) => {
           if (name === 'cname.example.com') {
             callback(null, ['target.example.com']);
+          } else if (name === 'empty.example.com') {
+            callback(null, []);
           } else {
             callback(new Error('not found'), null);
           }
@@ -114,6 +116,11 @@ t.test('lookup dns with mock responses', async t => {
     async () => await resolveCnameRecord('not-found'),
     /not found/,
     'should reject on error'
+  );
+  await t.rejects(
+    async () => await resolveCnameRecord('empty.example.com'),
+    {code: 'ENODATA'},
+    'should reject with ENODATA when no CNAME records are returned'
   );
 });
 

@@ -68,7 +68,11 @@ export async function resolveCnameRecord(name: string): Promise<string> {
         return;
       }
       if (!addresses || addresses.length === 0) {
-        reject(new Error('No CNAME records found for ' + name));
+        reject(
+          Object.assign(new Error('No CNAME records found for ' + name), {
+            code: 'ENODATA',
+          })
+        );
         return;
       }
       resolve(addresses[0]);

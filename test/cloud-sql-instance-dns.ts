@@ -70,7 +70,7 @@ t.test('CloudSQLInstance DNS Lookup', async t => {
       resolveARecord: async (name: string) => resolveARecordMock(name),
       resolveTxtRecord: async (name: string) => resolveTXTRecordMock(name),
       resolveCnameRecord: async () => {
-        throw new Error('CNAME not mocked');
+        throw Object.assign(new Error('CNAME not mocked'), {code: 'ENODATA'});
       },
     },
   });

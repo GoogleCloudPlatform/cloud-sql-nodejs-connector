@@ -183,7 +183,9 @@ t.test('resolveDomainName Mock DNS', async t => {
           }
         },
         resolveCnameRecord: async name => {
-          throw new Error('CNAME not found for ' + name);
+          throw Object.assign(new Error('CNAME not found for ' + name), {
+            code: 'ENODATA',
+          });
         },
       },
     }
@@ -232,7 +234,9 @@ t.test('resolveInstanceName Mock DNS', async t => {
           }
         },
         resolveCnameRecord: async name => {
-          throw new Error('CNAME not found for ' + name);
+          throw Object.assign(new Error('CNAME not found for ' + name), {
+            code: 'ENODATA',
+          });
         },
       },
     }
@@ -532,7 +536,9 @@ t.test('resolveDomainName with PSC DNS and CNAME', async t => {
             case 'cname-loop-2.example.com':
               return 'cname-loop-1.example.com';
             default:
-              throw new Error('CNAME not found');
+              throw Object.assign(new Error('CNAME not found'), {
+                code: 'ENODATA',
+              });
           }
         },
       },
@@ -634,7 +640,9 @@ t.test(
             if (name === 'cname-with-forged-txt.example.com') {
               return '0123456789ab.fedcba9876543.us-central1.sql-psc.goog';
             }
-            throw new Error('CNAME not found');
+            throw Object.assign(new Error('CNAME not found'), {
+              code: 'ENODATA',
+            });
           },
         },
       }
@@ -679,3 +687,106 @@ t.test(
     });
   }
 );
+
+t.test('resolveDomainName handles CNAME casing and error codes', async t => {
+  const txtLookups: string[] = [];
+  const servfailErr = Object.assign(
+    new Error('queryCname ESERVFAIL servfail.example.com'),
+    {code: 'ESERVFAIL'}
+  );
+
+  const {resolveDomainName} = t.mockRequire(
+    '../src/parse-instance-connection-name',
+    {
+      '../src/dns-lookup': {
+        resolveTxtRecord: async (name: string) => {
+          txtLookups.push(name);
+          switch (name) {
+            case 'servfail.example.com':
+            case 'enodata.example.com':
+            case 'enotfound.example.com':
+              return ['my-project:region-1:my-instance'];
+            default:
+              throw new Error('TXT not found');
+          }
+        },
+        resolveCnameRecord: async (name: string) => {
+          switch (name) {
+            case 'cname-mixed.example.com':
+              return '0123456789AB.FEDCBA9876543.US-CENTRAL1.SQL-PSC.GOOG.';
+            case 'cname-self.example.com':
+              return 'CNAME-SELF.EXAMPLE.COM.';
+            case 'servfail.example.com':
+              throw servfailErr;
+            case 'enodata.example.com':
+              throw Object.assign(new Error('No CNAME records'), {
+                code: 'ENODATA',
+              });
+            case 'enotfound.example.com':
+              throw Object.assign(new Error('Domain not found'), {
+                code: 'ENOTFOUND',
+              });
+            default:
+              throw Object.assign(new Error('CNAME not found'), {
+                code: 'ENODATA',
+              });
+          }
+        },
+      },
+    }
+  );
+
+  const mockFetcher = {
+    resolveConnectSettings: async (region: string, dnsName: string) => {
+      t.equal(region, 'us-central1');
+      t.equal(dnsName, '0123456789ab.fedcba9876543.us-central1.sql-psc.goog');
+      return 'my-project:us-central1:my-instance';
+    },
+  };
+
+  const mixed = await resolveDomainName('cname-mixed.example.com', mockFetcher);
+  t.same(mixed, {
+    projectId: 'my-project',
+    regionId: 'us-central1',
+    instanceId: 'my-instance',
+    domainName: 'cname-mixed.example.com',
+  });
+
+  await t.rejects(resolveDomainName('cname-self.example.com', mockFetcher), {
+    code: 'EDOMAINNAMELOOKUPFAILED',
+    message: /CNAME record loop detected or record not found/,
+  });
+
+  await t.rejects(resolveDomainName('servfail.example.com', mockFetcher), {
+    code: 'EDOMAINNAMELOOKUPFAILED',
+    message: /queryCname ESERVFAIL/,
+    errors: [{code: 'ESERVFAIL'}],
+  });
+  t.same(
+    txtLookups,
+    [],
+    'should not fall through to TXT on ESERVFAIL CNAME error'
+  );
+
+  const fromEnodata = await resolveDomainName(
+    'enodata.example.com',
+    mockFetcher
+  );
+  t.same(fromEnodata, {
+    projectId: 'my-project',
+    regionId: 'region-1',
+    instanceId: 'my-instance',
+    domainName: 'enodata.example.com',
+  });
+
+  const fromEnotfound = await resolveDomainName(
+    'enotfound.example.com',
+    mockFetcher
+  );
+  t.same(fromEnotfound, {
+    projectId: 'my-project',
+    regionId: 'region-1',
+    instanceId: 'my-instance',
+    domainName: 'enotfound.example.com',
+  });
+});
