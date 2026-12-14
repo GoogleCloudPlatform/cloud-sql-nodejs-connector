@@ -305,10 +305,10 @@ t.test(
       ],
       customSubjectAlternativeNames: [
         'db.example-customer.com',
-        'write.victim-cluster.global.sql-psc.goog',
-        'victim.12345.us-central1.sql.goog.',
+        'write.cluster-a.global.sql-psc.goog',
+        'instance-a.12345.us-central1.sql.goog.',
         'PRIMARY.123456789.CLUSTER.GLOBAL.SQL-PSA.GOOG',
-        'victim.12345.us-central1.sql-psa-autopush.goog',
+        'instance-a.12345.us-central1.sql-psa-autopush.goog',
         'not-a-google-domain.sql.goog.example.com',
       ],
       serverCaMode: 'CUSTOMER_MANAGED_CAS_CA',

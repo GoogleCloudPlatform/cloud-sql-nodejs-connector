@@ -71,23 +71,23 @@ t.test('parseInstanceConnectionname', async t => {
     'should throw type error if an extra item is provided'
   );
 
-  for (const malicious of [
-    'my-project:region-1:victim/restart#',
-    'my-project:region-1:../../other/instances/victim',
-    'my-project/evil:region-1:my-instance',
+  for (const invalid of [
+    'my-project:region-1:inst/a#b?c=d',
+    'my-project:region-1:../other/instance-a',
+    'my-project/extra:region-1:my-instance',
     '..:my-project:region-1:my-instance',
     'my-project:region-1:my-instance?foo=bar',
     'prefix my-project:region-1:my-instance suffix',
   ]) {
     t.throws(
-      () => parseInstanceConnectionName(malicious),
+      () => parseInstanceConnectionName(invalid),
       {code: 'EBADCONNECTIONNAME'},
-      `should reject path/fragment injection in connection name: ${malicious}`
+      `should reject invalid characters in connection name: ${invalid}`
     );
     t.equal(
-      isInstanceConnectionName(malicious),
+      isInstanceConnectionName(invalid),
       false,
-      `isInstanceConnectionName should reject: ${malicious}`
+      `isInstanceConnectionName should reject: ${invalid}`
     );
   }
 
@@ -621,8 +621,8 @@ t.test(
             switch (name) {
               case 'ambiguous.example.com':
                 return [
-                  'aaa-attacker:us-central1:rogue',
-                  'my-project:us-central1:victim',
+                  'project-a:us-central1:instance-a',
+                  'project-b:us-central1:instance-b',
                 ];
               case 'mixed-and-dup.example.com':
                 return [
@@ -630,14 +630,14 @@ t.test(
                   'my-project:us-central1:my-instance',
                   'my-project:us-central1:my-instance',
                 ];
-              case 'cname-with-forged-txt.example.com':
-                return ['attacker-project:us-central1:rogue-instance'];
+              case 'cname-with-txt.example.com':
+                return ['project-b:us-central1:instance-b'];
               default:
                 throw new Error('TXT not found');
             }
           },
           resolveCnameRecord: async (name: string) => {
-            if (name === 'cname-with-forged-txt.example.com') {
+            if (name === 'cname-with-txt.example.com') {
               return '0123456789ab.fedcba9876543.us-central1.sql-psc.goog';
             }
             throw Object.assign(new Error('CNAME not found'), {
@@ -652,11 +652,11 @@ t.test(
       resolveConnectSettings: async (region: string, dnsName: string) => {
         t.equal(region, 'us-central1');
         t.equal(dnsName, '0123456789ab.fedcba9876543.us-central1.sql-psc.goog');
-        return 'victim-project:us-central1:victim-instance';
+        return 'project-a:us-central1:instance-a';
       },
     };
 
-    // Multiple distinct valid ICNs in TXT must fail closed.
+    // Multiple distinct valid ICNs in TXT are rejected.
     await t.rejects(resolveDomainName('ambiguous.example.com', mockFetcher), {
       code: 'EDOMAINNAMELOOKUPFAILED',
       message: /Multiple valid Cloud SQL instance connection names/,
@@ -674,16 +674,16 @@ t.test(
       domainName: 'mixed-and-dup.example.com',
     });
 
-    // CNAME takes precedence over a forged TXT record at the same owner name.
+    // CNAME takes precedence over a TXT record at the same owner name.
     const cnameWins = await resolveDomainName(
-      'cname-with-forged-txt.example.com',
+      'cname-with-txt.example.com',
       mockFetcher
     );
     t.same(cnameWins, {
-      projectId: 'victim-project',
+      projectId: 'project-a',
       regionId: 'us-central1',
-      instanceId: 'victim-instance',
-      domainName: 'cname-with-forged-txt.example.com',
+      instanceId: 'instance-a',
+      domainName: 'cname-with-txt.example.com',
     });
   }
 );

@@ -76,9 +76,8 @@ function collectAuthoritativeDnsNames(
   addName(legacyDnsName);
   if (customSans) {
     for (const san of customSans) {
-      // Ignore Google-managed Cloud SQL domains in customer-configured custom
-      // SANs so a rogue CUSTOMER_MANAGED_CAS_CA instance cannot claim another
-      // instance's write endpoint or Google-managed DNS name.
+      // Exclude Google-managed Cloud SQL domains from custom SANs; only
+      // metadata dnsNames and dnsName authorize those names.
       if (san && isGoogleManagedCloudSqlDomain(san)) {
         continue;
       }

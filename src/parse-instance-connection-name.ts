@@ -108,10 +108,9 @@ export async function resolveInstanceName(
   }
 }
 
-// Anchored and restricted to valid GCP project/region/instance identifier
-// characters (supporting legacy domain-scoped project IDs like
-// "google.com:PROJECT") to prevent URL path/query/fragment injection from
-// untrusted DNS TXT records.
+// Anchored and restricted to valid GCP project, region, and instance identifier
+// characters (including domain-scoped project IDs such as
+// "google.com:PROJECT").
 const connectionNameRegex =
   /^(?<projectId>(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*:)?[a-zA-Z0-9_-]+):(?<regionId>[a-zA-Z0-9_-]+):(?<instanceId>[a-zA-Z0-9_-]+)$/;
 
@@ -164,8 +163,7 @@ export async function resolveDomainName(
       return info;
     }
 
-    // Check CNAME before TXT so a forged TXT record at a CNAME owner name
-    // cannot preempt CNAME -> ResolveConnectSettings resolution.
+    // Check CNAME before TXT so CNAME records take precedence at the same owner name.
     let cnameErr: Error | undefined;
     let cnameVal = '';
     try {
@@ -217,7 +215,7 @@ export async function resolveDomainName(
     }
 
     // Collect distinct valid Cloud SQL instance connection names from TXT
-    // records and fail closed if more than one distinct instance is advertised.
+    // records and reject if more than one distinct instance is returned.
     // Non-ICN TXT records (such as SPF or domain verification records) are ignored.
     const validByKey = new Map<string, InstanceConnectionInfo>();
     for (const record of records) {

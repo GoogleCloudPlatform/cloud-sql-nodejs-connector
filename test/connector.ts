@@ -1679,10 +1679,10 @@ t.test(
         const {Connector} = t.mockRequire('../src/connector', {
           '../src/parse-instance-connection-name': {
             resolveInstanceName: async () => ({
-              projectId: 'attacker-proj',
+              projectId: 'project-b',
               regionId: 'us-east1',
-              instanceId: 'rogue-inst',
-              domainName: 'write.victim.global.sql-psc.goog',
+              instanceId: 'instance-b',
+              domainName: 'write.cluster-a.global.sql-psc.goog',
             }),
           },
           '../src/sqladmin-fetcher': {
@@ -1691,8 +1691,8 @@ t.test(
                 return Promise.resolve({
                   ipAddresses: {},
                   serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
-                  dnsName: 'rogue.12345.us-east1.sql-psc.goog',
-                  dnsNames: ['rogue.12345.us-east1.sql-psc.goog'],
+                  dnsName: 'instance-b.12345.us-east1.sql-psc.goog',
+                  dnsNames: ['instance-b.12345.us-east1.sql-psc.goog'],
                 });
               }
             },
@@ -1715,7 +1715,7 @@ t.test(
           async () => {
             await connector.getOptions({
               ipType: IpAddressTypes.SQL_DATA,
-              instanceConnectionName: 'write.victim.global.sql-psc.goog',
+              instanceConnectionName: 'write.cluster-a.global.sql-psc.goog',
             });
           },
           {
