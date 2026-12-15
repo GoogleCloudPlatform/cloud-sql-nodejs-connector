@@ -380,6 +380,12 @@ export class Connector {
   // const res = await pool.query('SELECT * FROM pg_catalog.pg_tables;')
   async getOptions(opts: ConnectionOptions): Promise<DriverOptions> {
     const {instances} = this;
+    if (instances.isClosed()) {
+      throw new CloudSQLConnectorError({
+        code: 'ERRCLOSED',
+        message: 'The connector was closed.',
+      });
+    }
 
     const instanceInfo = await resolveInstanceName(
       opts.instanceConnectionName,

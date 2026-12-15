@@ -897,13 +897,27 @@ t.test(
     t.match(pgErr1.message, /Refreshing connection info/);
     t.match(pgErr2.message, /Refreshing connection info/);
 
-    // 2. Async connector() pattern (used by tedious) must receive error after await
+    // 2. Async connector() called from a macrotask (as tedious does) must
+    // receive the error after await, and a caller that never attaches 'error'
+    // must not crash the process with an uncaught exception.
     const asyncConnector = async () => driverOpts.stream();
-    const tediousSock = await asyncConnector();
-    const tediousErr = await new Promise<Error>(resolve => {
-      tediousSock.once('error', resolve);
+    const tediousErr = await new Promise<Error>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('timed out waiting for async connector error')),
+        1000
+      );
+      setImmediate(async () => {
+        const tediousSock = await asyncConnector();
+        tediousSock.once('error', (err: Error) => {
+          clearTimeout(timer);
+          resolve(err);
+        });
+      });
     });
     t.match(tediousErr.message, /Refreshing connection info/);
+
+    driverOpts.stream();
+    await new Promise<void>(res => setImmediate(() => setImmediate(res)));
 
     // Release gate so first reload fails transiently
     reloadGate.resolve();
@@ -945,7 +959,7 @@ t.test(
     const th = setupConnectorModule(t);
     const connector = new th.Connector();
 
-    await connector.getOptions({
+    const driverOpts = await connector.getOptions({
       ipType: 'PUBLIC',
       authType: 'PASSWORD',
       domainName: 'db.example.com',
@@ -975,6 +989,12 @@ t.test(
       'closed connector must not replace cache entry'
     );
     t.equal(oldEntry.instance.isClosed(), true);
+    const closedSockErr = await new Promise<Error & {code?: string}>(
+      resolve => {
+        driverOpts.stream().once('error', resolve);
+      }
+    );
+    t.equal(closedSockErr.code, 'ERRCLOSED');
     await t.rejects(
       connector.getOptions({
         ipType: 'PUBLIC',
