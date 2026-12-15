@@ -27,10 +27,7 @@ import {IpAddressTypes} from './ip-addresses';
 import {AuthTypes} from './auth-types';
 import {SQLAdminFetcher} from './sqladmin-fetcher';
 import {CloudSQLConnectorError} from './errors';
-import {
-  isInstanceDNSName,
-  resolveInstanceName,
-} from './parse-instance-connection-name';
+import {resolveInstanceName} from './parse-instance-connection-name';
 import {SqlDataClient} from './sql-data-client';
 import {InstanceConnectionInfo} from './instance-connection-info';
 
@@ -97,9 +94,8 @@ export declare interface TediousDriverOptions {
   connector: PromisedStreamFunction;
   encrypt: boolean;
 }
-// CacheEntry holds the promise and resolved instance metadata for
-// the connector's instances. The instance field will be set when
-// the promise resolves.
+// CacheEntry holds the in-flight promise, resolved instance metadata, or
+// terminal error for a cached Cloud SQL instance entry.
 class CacheEntry {
   promise: Promise<CloudSQLInstance>;
   instance?: CloudSQLInstance;
@@ -108,15 +104,16 @@ class CacheEntry {
 
   constructor(promise: Promise<CloudSQLInstance>) {
     this.promise = promise;
-    this.promise
-      .then(inst => {
+    this.promise.then(
+      inst => {
         this.instance = inst;
         this.settled = true;
-      })
-      .catch(err => {
+      },
+      err => {
         this.err = err;
         this.settled = true;
-      });
+      }
+    );
   }
 
   isResolved(): boolean {
@@ -141,6 +138,7 @@ class CloudSQLInstanceMap extends Map<string, CacheEntry> {
     this.sqlAdminFetcher = sqlAdminFetcher;
   }
 
+  // Marks the map closed so background failover callbacks stop spawning entries.
   close(): void {
     this.closed = true;
   }
@@ -164,11 +162,11 @@ class CloudSQLInstanceMap extends Map<string, CacheEntry> {
     );
   }
 
+  // Starts loading a new CloudSQLInstance for key and stores its CacheEntry.
   private startLoad(
     key: string,
     opts: ConnectionOptions
   ): Promise<CloudSQLInstance> {
-    const entryHolder: {entry?: CacheEntry} = {};
     const promise = CloudSQLInstance.getCloudSQLInstance({
       instanceConnectionName: opts.instanceConnectionName,
       domainName: opts.domainName,
@@ -178,45 +176,40 @@ class CloudSQLInstanceMap extends Map<string, CacheEntry> {
       sqlAdminFetcher: this.sqlAdminFetcher,
       failoverPeriod: opts.failoverPeriod,
       onDomainChanged: () => {
-        if (this.closed) {
-          return;
-        }
-        if (this.get(key) === entryHolder.entry) {
+        if (!this.closed && this.get(key) === newEntry) {
           // Proactively replace the closed entry so existing connection pools
           // reusing the stream() closure seamlessly dial the new primary.
-          this.startLoad(key, opts).catch(() => {
-            // Failure is stored on CacheEntry and retried on next dial/load.
-          });
+          this.startLoad(key, opts);
         }
       },
     });
     const newEntry = new CacheEntry(promise);
-    entryHolder.entry = newEntry;
     this.set(key, newEntry);
-    promise
-      .then(inst => {
+    promise.then(
+      inst => {
         if (this.closed && inst) {
           inst.close();
         }
-      })
-      .catch(() => {
+      },
+      () => {
         // Error is captured on CacheEntry and surfaced to callers awaiting promise.
-      });
+      }
+    );
     return promise;
   }
 
+  // Starts a background reload if the connector is open and no load is pending.
+  // Note: reloads on persistent errors are driven by caller connection attempts
+  // (no background retry loop), matching the Go connector's remove-on-error pattern.
   reloadInstance(opts: ConnectionOptions): void {
     if (this.closed) {
       return;
     }
     const key = this.cacheKey(opts);
-    const current = this.get(key);
-    if (current?.isPending()) {
+    if (this.get(key)?.isPending()) {
       return;
     }
-    this.startLoad(key, opts).catch(() => {
-      // Failure is stored on CacheEntry and retried on next dial/load.
-    });
+    this.startLoad(key, opts);
   }
 
   getEntry(opts: ConnectionOptions): CacheEntry | undefined {
@@ -224,6 +217,12 @@ class CloudSQLInstanceMap extends Map<string, CacheEntry> {
   }
 
   async loadInstance(opts: ConnectionOptions): Promise<void> {
+    if (this.closed) {
+      throw new CloudSQLConnectorError({
+        code: 'ERRCLOSED',
+        message: 'The connector was closed.',
+      });
+    }
     // in case an instance to that connection name has already
     // been setup there's no need to set it up again
     const key = this.cacheKey(opts);
@@ -232,17 +231,11 @@ class CloudSQLInstanceMap extends Map<string, CacheEntry> {
       if (entry.isResolved()) {
         await entry.instance?.checkDomainChanged();
         const current = this.get(key);
-        if (current && current !== entry) {
-          if (current.isResolved() && !current.instance?.isClosed?.()) {
-            return;
-          }
-          if (current.isPending()) {
-            await current.promise;
-            return;
-          }
-        } else if (!entry.instance?.isClosed?.()) {
-          // The instance is open and the domain has not changed.
-          // use the cached instance.
+        if (current?.isResolved() && !current.instance?.isClosed?.()) {
+          return;
+        }
+        if (current?.isPending()) {
+          await current.promise;
           return;
         }
       } else if (entry.isError()) {
@@ -258,10 +251,7 @@ class CloudSQLInstanceMap extends Map<string, CacheEntry> {
     }
 
     // Start the refresh and add a cache entry.
-    const promise = this.startLoad(key, opts);
-
-    // Wait for the cache entry to resolve.
-    await promise;
+    await this.startLoad(key, opts);
   }
 
   getInstance(opts: ConnectionOptions): CloudSQLInstance {
@@ -278,12 +268,14 @@ class CloudSQLInstanceMap extends Map<string, CacheEntry> {
   }
 }
 
+// Returns a Socket that destroys itself with err on the next check phase
+// (after both synchronous listeners and async Promise microtask listeners
+// such as tedious and SqlDataClient attach).
 function createFailingSocket(err: Error): Socket {
   const socket = new Socket();
   socket.connect = () => socket;
-  socket.setNoDelay = () => socket;
-  socket.setKeepAlive = () => socket;
-  process.nextTick(() => {
+  socket.on('error', () => {});
+  setImmediate(() => {
     socket.destroy(err);
   });
   return socket;
@@ -507,45 +499,35 @@ export class Connector {
     instances: CloudSQLInstanceMap,
     opts: ConnectionOptions
   ): Socket {
-    const entry = instances.getEntry(opts);
-    const targetName = opts.instanceConnectionName || opts.domainName;
-    if (entry?.isPending()) {
+    if (instances.isClosed()) {
       return createFailingSocket(
         new CloudSQLConnectorError({
-          message: `Refreshing connection info for instance: ${targetName}`,
-          code: 'ENOINSTANCEINFO',
+          code: 'ERRCLOSED',
+          message: 'The connector was closed.',
         })
       );
     }
-    if (entry?.isError()) {
+
+    const entry = instances.getEntry(opts);
+    if (
+      !entry ||
+      entry.isPending() ||
+      entry.err ||
+      entry.instance?.isClosed?.()
+    ) {
       instances.reloadInstance(opts);
       return createFailingSocket(
-        entry.err ||
+        entry?.err ??
           new CloudSQLConnectorError({
-            message: `Cannot find info for instance: ${targetName}`,
+            message: `Refreshing connection info for instance: ${
+              opts.instanceConnectionName || opts.domainName
+            }`,
             code: 'ENOINSTANCEINFO',
           })
       );
     }
 
     const cloudSqlInstance = instances.getInstance(opts);
-    if (cloudSqlInstance.isClosed?.()) {
-      if (instances.isClosed()) {
-        return createFailingSocket(
-          new CloudSQLConnectorError({
-            code: 'ERRCLOSED',
-            message: 'The connector was closed.',
-          })
-        );
-      }
-      instances.reloadInstance(opts);
-      return createFailingSocket(
-        new CloudSQLConnectorError({
-          message: `Refreshing connection info for instance: ${targetName}`,
-          code: 'ENOINSTANCEINFO',
-        })
-      );
-    }
 
     const {
       instanceInfo,
@@ -584,12 +566,6 @@ export class Connector {
           this.warnCnFallbackOnce(domainName, icn),
       });
       tlsSocket.once('error', () => {
-        if (
-          cloudSqlInstance.instanceInfo.domainName &&
-          !isInstanceDNSName(cloudSqlInstance.instanceInfo.domainName)
-        ) {
-          cloudSqlInstance.checkDomainChanged().catch(() => {});
-        }
         cloudSqlInstance.forceRefresh();
       });
       tlsSocket.once('secureConnect', async () => {
@@ -701,15 +677,19 @@ export class Connector {
         socket.setKeepAlive(true, 30 * 1000);
 
         if (opts.domainName) {
-          const cloudSqlInstance = instances.getInstance(opts);
-          socket.once('connect', () => {
-            cloudSqlInstance.setEstablishedConnection();
-          });
-          socket.once('error', () => {
-            cloudSqlInstance.forceRefresh();
-          });
+          const cloudSqlInstance = instances.getEntry(opts)?.instance;
+          if (cloudSqlInstance && !cloudSqlInstance.isClosed?.()) {
+            socket.once('connect', () => {
+              cloudSqlInstance.setEstablishedConnection();
+            });
+            socket.once('error', () => {
+              cloudSqlInstance.forceRefresh();
+            });
 
-          cloudSqlInstance.addSocket(socket);
+            cloudSqlInstance.addSocket(socket);
+          } else {
+            instances.reloadInstance(opts);
+          }
         }
 
         socket.connect = () => socket;

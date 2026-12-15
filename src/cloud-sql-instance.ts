@@ -260,6 +260,23 @@ export class CloudSQLInstance {
     if (this.closed) {
       return Promise.resolve();
     }
+    // Check whether a mutable domain name switched targets immediately on
+    // socket error instead of waiting for failoverPeriod or refresh throttling.
+    if (
+      this.instanceInfo.domainName &&
+      !isInstanceDNSName(this.instanceInfo.domainName)
+    ) {
+      return this.checkDomainChanged().then(() => {
+        if (this.closed) {
+          return;
+        }
+        return this.triggerForceRefresh();
+      });
+    }
+    return this.triggerForceRefresh();
+  }
+
+  private triggerForceRefresh(): Promise<void> {
     // if a refresh is already ongoing, just await for its promise to fulfill
     // so that a new instance info is available before reconnecting
     if (this.next) {
@@ -365,13 +382,15 @@ export class CloudSQLInstance {
         this.next = undefined;
       })
       .catch((err: unknown) => {
+        // Always release `next` before rethrowing or returning so subsequent
+        // forceRefresh() calls are never wedged on a rejected promise.
+        this.next = undefined;
+        if (this.closed) {
+          return;
+        }
         // In case there's already an active connection we won't throw
         // refresh errors to the final user, scheduling a new
         // immediate refresh instead.
-        if (this.closed) {
-          this.next = undefined;
-          return;
-        }
         if (this.establishedConnection) {
           if (currentRefreshId === this.scheduledRefreshID) {
             this.scheduleRefresh(0);
@@ -379,9 +398,6 @@ export class CloudSQLInstance {
         } else {
           throw err as Error;
         }
-
-        // This refresh cycle has failed, releases ref to next
-        this.next = undefined;
       })
       // The rate limiter needs to be initialized _after_ assigning a ref
       // to next in order to avoid race conditions with
@@ -408,11 +424,7 @@ export class CloudSQLInstance {
     // DNS), verify the domain still resolves to this instance before fetching
     // metadata or resolving A-records. Otherwise a refresh during failover can
     // pair the new primary's A-record IP with the old primary's server CA cert.
-    if (
-      this.ephemeralCert &&
-      this.instanceInfo.domainName &&
-      !isInstanceDNSName(this.instanceInfo.domainName)
-    ) {
+    if (this.ephemeralCert) {
       await this.checkDomainChanged();
       if (this.closed) {
         return Promise.reject('closed');
@@ -787,7 +799,11 @@ export class CloudSQLInstance {
     return this.closed;
   }
   async checkDomainChanged(): Promise<void> {
-    if (!this.instanceInfo.domainName || this.closed) {
+    if (
+      !this.instanceInfo.domainName ||
+      isInstanceDNSName(this.instanceInfo.domainName) ||
+      this.closed
+    ) {
       return;
     }
     if (this.checkDomainPromise) {

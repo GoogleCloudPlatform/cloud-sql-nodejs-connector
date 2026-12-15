@@ -522,6 +522,14 @@ t.test('Connector, custom userAgent', async t => {
   t.same(actualUserAgent, expectedUserAgent);
 });
 
+function createDeferred<T = void>() {
+  let resolve!: (val: T) => void;
+  const promise = new Promise<T>(res => {
+    resolve = res;
+  });
+  return {promise, resolve};
+}
+
 function setupConnectorModule(t) {
   setupCredentials(t);
   const response = {
@@ -530,7 +538,10 @@ function setupConnectorModule(t) {
     resolveAResponse: ['127.0.0.1'],
     dialedSockets: [] as Array<{instanceId: string; host: string}>,
     createdSockets: [] as EventEmitter[],
-    metadataDelayMs: 0,
+    metadataGate: null as Promise<void> | null,
+    onMetadataStart: null as (() => void) | null,
+    txtGate: null as Promise<void> | null,
+    onTxtStart: null as (() => void) | null,
     metadataError: null as Error | null,
     Connector: null,
   };
@@ -540,8 +551,9 @@ function setupConnectorModule(t) {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         async getInstanceMetadata(info: {instanceId?: string}) {
-          if (response.metadataDelayMs > 0) {
-            await new Promise(res => setTimeout(res, response.metadataDelayMs));
+          response.onMetadataStart?.();
+          if (response.metadataGate) {
+            await response.metadataGate;
           }
           if (response.metadataError) {
             throw response.metadataError;
@@ -566,7 +578,7 @@ function setupConnectorModule(t) {
       },
     },
     '../src/socket': {
-      ...require('../src/socket'),
+      ...t.mockRequire('../src/socket', {}),
       getSocket(opts: {instanceInfo: {instanceId: string}; host: string}) {
         response.dialedSockets.push({
           instanceId: opts.instanceInfo.instanceId,
@@ -601,6 +613,10 @@ function setupConnectorModule(t) {
       },
       '../src/dns-lookup': {
         async resolveTxtRecord(): Promise<string[]> {
+          response.onTxtStart?.();
+          if (response.txtGate) {
+            await response.txtGate;
+          }
           return [response.resolveTxtResponse];
         },
         async resolveCnameRecord(): Promise<string> {
@@ -613,6 +629,10 @@ function setupConnectorModule(t) {
     }),
     '../src/dns-lookup': {
       async resolveTxtRecord(): Promise<string[]> {
+        response.onTxtStart?.();
+        if (response.txtGate) {
+          await response.txtGate;
+        }
         return [response.resolveTxtResponse];
       },
       async resolveCnameRecord(): Promise<string> {
@@ -746,9 +766,8 @@ t.test(
     t.same(oldInstance.isClosed(), true, 'old instance is closed');
     t.same(mockSocket.destroyed, true, 'old instance closed its sockets');
 
-    const newInstance = connector.instances.get(
-      'db.example.com-PASSWORD-PUBLIC'
-    ).instance;
+    const newEntry = connector.instances.get('db.example.com-PASSWORD-PUBLIC');
+    const newInstance = await newEntry.promise;
     t.same(
       newInstance.instanceInfo.instanceId,
       'instance2',
@@ -759,7 +778,7 @@ t.test(
 );
 
 t.test(
-  'Connector stream() reconnects to new primary after background DNS failover without calling getOptions again',
+  'Connector stream() reconnects to new primary after DNS failover without calling getOptions again',
   async t => {
     const th = setupConnectorModule(t);
     const connector = new th.Connector();
@@ -771,8 +790,9 @@ t.test(
       ipType: 'PUBLIC',
       authType: 'PASSWORD',
       instanceConnectionName: 'write.cluster.global.sql-psc.goog',
-      failoverPeriod: 15,
+      failoverPeriod: 60000,
     });
+    const key = 'write.cluster.global.sql-psc.goog-PASSWORD-PUBLIC';
 
     // Initial connection uses instance1
     driverOpts.stream();
@@ -780,10 +800,11 @@ t.test(
     t.same(th.dialedSockets[0].instanceId, 'instance');
     t.same(th.dialedSockets[0].host, '127.0.0.1');
 
-    // Simulate DNS failover to instance2
+    // Simulate DNS failover to instance2 and trigger domain check deterministically
     th.resolveTxtResponse = 'project:region2:instance2';
     th.resolveAResponse = ['127.0.0.2'];
-    await new Promise(res => setTimeout(res, 60));
+    await connector.instances.get(key).instance.checkDomainChanged();
+    await connector.instances.get(key).promise;
 
     // Existing stream() closure must dial instance2 without re-calling getOptions()
     driverOpts.stream();
@@ -806,20 +827,23 @@ t.test(
       ipType: 'PUBLIC',
       authType: 'PASSWORD',
       domainName: 'db.example.com',
-      failoverPeriod: 60000, // very long timer to prove socket error triggers check
+      failoverPeriod: 60000,
     });
+    const key = 'db.example.com-PASSWORD-PUBLIC';
 
     driverOpts.stream();
     t.same(th.dialedSockets[0].instanceId, 'instance');
 
+    const reloadStarted = createDeferred();
+    th.onMetadataStart = () => reloadStarted.resolve();
+
     // DNS flips and active socket errors
     th.resolveTxtResponse = 'project:region2:instance2';
     th.resolveAResponse = ['127.0.0.2'];
-    // Attach a dummy error listener so EventEmitter does not throw
-    th.createdSockets[0].on('error', () => {});
     th.createdSockets[0].emit('error', new Error('ECONNRESET'));
 
-    await new Promise(res => setTimeout(res, 40));
+    await reloadStarted.promise;
+    await connector.instances.get(key).promise;
 
     driverOpts.stream();
     t.same(th.dialedSockets.length, 2);
@@ -829,62 +853,94 @@ t.test(
 );
 
 t.test(
-  'Connector stream() returns async failing socket during pending reload and recovers after transient reload error',
+  'Connector stream() handles pending reload, transient error, deleted entry, pg.Pool, and tedious without uncaught errors',
   async t => {
+    const {Pool} = require('pg');
     const th = setupConnectorModule(t);
     const connector = new th.Connector();
     t.after(() => {
       connector.close();
     });
 
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => uncaught.push(err);
+    process.on('uncaughtException', onUncaught);
+    t.after(() => process.off('uncaughtException', onUncaught));
+
     const driverOpts = await connector.getOptions({
       ipType: 'PUBLIC',
       authType: 'PASSWORD',
       domainName: 'db.example.com',
-      failoverPeriod: 15,
+      failoverPeriod: 60000,
     });
+    const key = 'db.example.com-PASSWORD-PUBLIC';
 
-    // Fail the first reload attempt transiently and add delay so reload is pending
+    // Gate reload metadata deterministically so entry stays pending
+    const reloadGate = createDeferred();
+    const reloadStarted = createDeferred();
+    th.metadataGate = reloadGate.promise;
+    th.onMetadataStart = () => reloadStarted.resolve();
+    th.metadataError = new Error('transient admin api failure');
     th.resolveTxtResponse = 'project:region2:instance2';
     th.resolveAResponse = ['127.0.0.2'];
-    th.metadataDelayMs = 40;
-    th.metadataError = new Error('transient admin api failure');
 
-    // Wait for checkDomainChanged to start the delayed reload
-    await new Promise(res => setTimeout(res, 25));
+    await connector.instances.get(key).instance.checkDomainChanged();
+    await reloadStarted.promise;
 
-    // Calling stream() while reload is pending must NOT throw synchronously
-    const pendingSock = driverOpts.stream();
-    const pendingErr = await new Promise<Error>(resolve => {
-      pendingSock.once('error', resolve);
+    // 1. Concurrent pg.Pool queries during pending reload must not throw synchronously
+    const pool = new Pool({max: 1, stream: driverOpts.stream});
+    const [pgErr1, pgErr2] = await Promise.all([
+      pool.query('SELECT 1').catch((e: Error) => e),
+      pool.query('SELECT 1').catch((e: Error) => e),
+    ]);
+    await pool.end();
+    t.match(pgErr1.message, /Refreshing connection info/);
+    t.match(pgErr2.message, /Refreshing connection info/);
+
+    // 2. Async connector() pattern (used by tedious) must receive error after await
+    const asyncConnector = async () => driverOpts.stream();
+    const tediousSock = await asyncConnector();
+    const tediousErr = await new Promise<Error>(resolve => {
+      tediousSock.once('error', resolve);
     });
-    t.match(pendingErr.message, /Refreshing connection info/);
+    t.match(tediousErr.message, /Refreshing connection info/);
 
-    // Wait for transient reload failure to settle
-    await new Promise(res => setTimeout(res, 40));
+    // Release gate so first reload fails transiently
+    reloadGate.resolve();
+    await connector.instances.get(key).promise.catch(() => {});
 
-    // Clear the transient error; next stream() call triggers retry and emits error asynchronously
+    // 3. Another getOptions() deletes the errored entry; existing stream() must self-heal
+    await t.rejects(
+      connector.getOptions({
+        ipType: 'PUBLIC',
+        authType: 'PASSWORD',
+        domainName: 'db.example.com',
+        failoverPeriod: 60000,
+      }),
+      /transient admin api failure/
+    );
+    t.equal(connector.instances.get(key), undefined, 'errored entry deleted');
+
     th.metadataError = null;
-    th.metadataDelayMs = 10;
-    const retrySock = driverOpts.stream();
-    const retryErr = await new Promise<Error>(resolve => {
-      retrySock.once('error', resolve);
+    th.metadataGate = null;
+    const selfHealSock = driverOpts.stream();
+    const selfHealErr = await new Promise<Error>(resolve => {
+      selfHealSock.once('error', resolve);
     });
-    t.match(retryErr.message, /transient admin api failure/);
+    t.match(selfHealErr.message, /Refreshing connection info/);
 
-    // Wait for retry reload to succeed
-    await new Promise(res => setTimeout(res, 40));
-
-    // Subsequent stream() dials instance2 cleanly
+    // Await replacement load and verify stream() dials instance2
+    await connector.instances.get(key).promise;
     driverOpts.stream();
     t.same(th.dialedSockets.length, 1);
     t.same(th.dialedSockets[0].instanceId, 'instance2');
     t.same(th.dialedSockets[0].host, '127.0.0.2');
+    t.equal(uncaught.length, 0, 'no uncaught exceptions during failover');
   }
 );
 
 t.test(
-  'Connector close() prevents background domain failover from spawning replacement instance',
+  'Connector close() during in-flight domain check prevents spawning replacement instance',
   async t => {
     const th = setupConnectorModule(t);
     const connector = new th.Connector();
@@ -893,24 +949,125 @@ t.test(
       ipType: 'PUBLIC',
       authType: 'PASSWORD',
       domainName: 'db.example.com',
-      failoverPeriod: 15,
+      failoverPeriod: 60000,
     });
+    const key = 'db.example.com-PASSWORD-PUBLIC';
+    const oldEntry = connector.instances.get(key);
 
-    const oldEntry = connector.instances.get('db.example.com-PASSWORD-PUBLIC');
-    connector.close();
-
+    // Pause checkDomainChanged mid-DNS-lookup, then close connector before DNS resolves
+    const txtGate = createDeferred();
+    const txtStarted = createDeferred();
+    th.txtGate = txtGate.promise;
+    th.onTxtStart = () => txtStarted.resolve();
     th.resolveTxtResponse = 'project:region2:instance2';
-    await new Promise(res => setTimeout(res, 50));
 
-    const currentEntry = connector.instances.get(
-      'db.example.com-PASSWORD-PUBLIC'
-    );
+    const checkPromise = oldEntry.instance.checkDomainChanged();
+    await txtStarted.promise;
+
+    // Trigger close() while checkDomainChanged is suspended on DNS
+    connector.close();
+    txtGate.resolve();
+    await checkPromise;
+
     t.equal(
-      currentEntry,
+      connector.instances.get(key),
       oldEntry,
       'closed connector must not replace cache entry'
     );
     t.equal(oldEntry.instance.isClosed(), true);
+    await t.rejects(
+      connector.getOptions({
+        ipType: 'PUBLIC',
+        authType: 'PASSWORD',
+        domainName: 'db.example.com',
+      }),
+      {code: 'ERRCLOSED'}
+    );
+  }
+);
+
+t.test(
+  'Connector SQL_DATA with domainName does not throw or leak tunnel socket while reload is pending',
+  async t => {
+    setupCredentials(t);
+    const reloadGate = createDeferred();
+    const reloadStarted = createDeferred();
+    let txtResponse = 'my-project:us-east1:instance1';
+    let metadataCalls = 0;
+
+    const mockDns = {
+      async resolveTxtRecord(): Promise<string[]> {
+        return [txtResponse];
+      },
+      async resolveCnameRecord(): Promise<string> {
+        throw Object.assign(new Error('no cname'), {code: 'ENODATA'});
+      },
+    };
+
+    const {Connector} = t.mockRequire('../src/connector', {
+      '../src/dns-lookup': mockDns,
+      '../src/cloud-sql-instance': t.mockRequire('../src/cloud-sql-instance', {
+        '../src/dns-lookup': mockDns,
+      }),
+      '../src/sqladmin-fetcher': {
+        SQLAdminFetcher: class {
+          async getInstanceMetadata() {
+            metadataCalls++;
+            if (metadataCalls >= 3) {
+              reloadStarted.resolve();
+              await reloadGate.promise;
+            }
+            return {
+              ipAddresses: {},
+              serverCaMode: 'GOOGLE_MANAGED_CAS_CA',
+              dnsName: 'write.cluster.global.sql-psc.goog',
+              dnsNames: ['write.cluster.global.sql-psc.goog'],
+            };
+          }
+        },
+      },
+      '../src/sql-data-client': {
+        SqlDataClient: class {
+          start() {
+            return Promise.resolve(54321);
+          }
+          connect() {
+            return Object.assign(new EventEmitter(), {
+              setKeepAlive() {
+                return this;
+              },
+              destroy() {},
+            });
+          }
+          close() {
+            return Promise.resolve();
+          }
+        },
+      },
+    });
+
+    const connector = new Connector();
+    t.after(() => {
+      reloadGate.resolve();
+      connector.close();
+    });
+
+    const opts = await connector.getOptions({
+      ipType: IpAddressTypes.SQL_DATA,
+      authType: AuthTypes.PASSWORD,
+      domainName: 'write.cluster.global.sql-psc.goog',
+      failoverPeriod: 60000,
+    });
+    const key = 'write.cluster.global.sql-psc.goog-PASSWORD-SQL_DATA';
+
+    txtResponse = 'my-project:us-west1:instance2';
+    await connector.instances.get(key).instance.checkDomainChanged();
+    await reloadStarted.promise;
+
+    // Must not throw ENOINSTANCEINFO synchronously while replacement is pending
+    t.doesNotThrow(() => {
+      opts.stream();
+    }, 'SQL_DATA stream() should not throw synchronously while domain entry reloads');
   }
 );
 
@@ -1050,6 +1207,20 @@ t.test('Connector startLocalProxy manages and cleans up sockets', async t => {
   clientSocket1.emit('close');
   t.equal(connector.sockets.size, 0, 'client socket removed on close');
 
+  // Simulate a connection whose upstream stream socket emits an error
+  const clientSocketErr = new MockSocket();
+  mockServer.emit('connection', clientSocketErr);
+  t.equal(connector.sockets.size, 2, 'error test connection pair tracked');
+  const streamSocketErr = mockStreamSockets[1];
+  streamSocketErr.emit('error', new Error('upstream refresh error'));
+  t.equal(
+    clientSocketErr.destroyed,
+    true,
+    'client socket destroyed when upstream stream socket errors'
+  );
+  streamSocketErr.emit('close');
+  t.equal(connector.sockets.size, 0, 'errored pair cleaned up');
+
   // Simulate another connection
   const clientSocket2 = new MockSocket();
   mockServer.emit('connection', clientSocket2);
@@ -1065,7 +1236,7 @@ t.test('Connector startLocalProxy manages and cleans up sockets', async t => {
   );
   t.equal(clientSocket2.destroyed, true, 'remaining client socket destroyed');
   t.equal(
-    mockStreamSockets[1].destroyed,
+    mockStreamSockets[2].destroyed,
     true,
     'remaining stream socket destroyed'
   );
