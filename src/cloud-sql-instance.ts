@@ -135,6 +135,7 @@ interface CloudSQLInstanceOptions {
   limitRateInterval?: number;
   sqlAdminFetcher: Fetcher;
   failoverPeriod?: number;
+  onDomainChanged?: () => void;
   dialFunc?: (
     opts: SocketOptions,
     onSecureConnect?: () => void
@@ -161,7 +162,12 @@ export class CloudSQLInstance {
       options: options,
       instanceInfo,
     });
-    await instance.refresh();
+    try {
+      await instance.refresh();
+    } catch (err) {
+      instance.close();
+      throw err;
+    }
     return instance;
   }
 
@@ -174,10 +180,12 @@ export class CloudSQLInstance {
   private next?: Promise<RefreshResult>;
   private scheduledRefreshID?: ReturnType<typeof setTimeout> | null = undefined;
   private checkDomainID?: ReturnType<typeof setInterval> | null = undefined;
+  private checkDomainPromise?: Promise<void>;
   /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
   private throttle?: any;
   private closed = false;
   private failoverPeriod: number;
+  private readonly onDomainChanged?: () => void;
   private sockets = new Set<DestroyableSocket>();
   private iamPrincipals = new Map<string, {user: string; database: string}>();
   private readonly activeProbeAborts = new Set<() => void>();
@@ -209,6 +217,7 @@ export class CloudSQLInstance {
     this.limitRateInterval = options.limitRateInterval || 30 * 1000; // 30 seconds
     this.sqlAdminFetcher = options.sqlAdminFetcher;
     this.failoverPeriod = options.failoverPeriod || 30 * 1000; // 30 seconds
+    this.onDomainChanged = options.onDomainChanged;
     this.dialFunc = options.dialFunc;
 
     if (instanceInfo) {
@@ -248,6 +257,26 @@ export class CloudSQLInstance {
   }
 
   forceRefresh(): Promise<void> {
+    if (this.closed) {
+      return Promise.resolve();
+    }
+    // Check whether a mutable domain name switched targets immediately on
+    // socket error instead of waiting for failoverPeriod or refresh throttling.
+    if (
+      this.instanceInfo.domainName &&
+      !isInstanceDNSName(this.instanceInfo.domainName)
+    ) {
+      return this.checkDomainChanged().then(() => {
+        if (this.closed) {
+          return;
+        }
+        return this.triggerForceRefresh();
+      });
+    }
+    return this.triggerForceRefresh();
+  }
+
+  private triggerForceRefresh(): Promise<void> {
     // if a refresh is already ongoing, just await for its promise to fulfill
     // so that a new instance info is available before reconnecting
     if (this.next) {
@@ -353,6 +382,12 @@ export class CloudSQLInstance {
         this.next = undefined;
       })
       .catch((err: unknown) => {
+        // Always release `next` before rethrowing or returning so subsequent
+        // forceRefresh() calls are never wedged on a rejected promise.
+        this.next = undefined;
+        if (this.closed) {
+          return;
+        }
         // In case there's already an active connection we won't throw
         // refresh errors to the final user, scheduling a new
         // immediate refresh instead.
@@ -363,9 +398,6 @@ export class CloudSQLInstance {
         } else {
           throw err as Error;
         }
-
-        // This refresh cycle has failed, releases ref to next
-        this.next = undefined;
       })
       // The rate limiter needs to be initialized _after_ assigning a ref
       // to next in order to avoid race conditions with
@@ -386,6 +418,17 @@ export class CloudSQLInstance {
       // The connector may be closed while the rate limiter delayed
       // a call to performRefresh() so check this.closed before continuing.
       return Promise.reject('closed');
+    }
+
+    // On subsequent refreshes for a mutable domain name (e.g., Write Endpoint
+    // DNS), verify the domain still resolves to this instance before fetching
+    // metadata or resolving A-records. Otherwise a refresh during failover can
+    // pair the new primary's A-record IP with the old primary's server CA cert.
+    if (this.ephemeralCert) {
+      await this.checkDomainChanged();
+      if (this.closed) {
+        return Promise.reject('closed');
+      }
     }
 
     const metadata: InstanceMetadata =
@@ -755,26 +798,44 @@ export class CloudSQLInstance {
   isClosed(): boolean {
     return this.closed;
   }
-  async checkDomainChanged() {
-    if (!this.instanceInfo.domainName) {
+  async checkDomainChanged(): Promise<void> {
+    if (
+      !this.instanceInfo.domainName ||
+      isInstanceDNSName(this.instanceInfo.domainName) ||
+      this.closed
+    ) {
       return;
     }
-
-    try {
-      const newInfo = await resolveInstanceName(
-        undefined,
-        this.instanceInfo.domainName,
-        this.sqlAdminFetcher
-      );
-      if (!isSameInstance(this.instanceInfo, newInfo)) {
-        // Domain name changed. Close and remove, then create a new map entry.
-        this.close();
-      }
-    } catch (err) {
-      if (this.isNonTransient(err)) {
-        this.close();
-      }
+    if (this.checkDomainPromise) {
+      return this.checkDomainPromise;
     }
+
+    this.checkDomainPromise = (async () => {
+      try {
+        const newInfo = await resolveInstanceName(
+          undefined,
+          this.instanceInfo.domainName,
+          this.sqlAdminFetcher
+        );
+        if (this.closed) {
+          return;
+        }
+        if (!isSameInstance(this.instanceInfo, newInfo)) {
+          // Domain name changed. Close this instance and notify the map so a
+          // replacement entry can be created for the new target.
+          this.close();
+          this.onDomainChanged?.();
+        }
+      } catch (err) {
+        if (!this.closed && this.isNonTransient(err)) {
+          this.close();
+        }
+      } finally {
+        this.checkDomainPromise = undefined;
+      }
+    })();
+
+    return this.checkDomainPromise;
   }
 
   private isNonTransient(err: unknown): boolean {

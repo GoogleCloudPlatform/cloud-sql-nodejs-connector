@@ -1599,4 +1599,178 @@ t.test('CloudSQLInstance', async t => {
       );
     }
   );
+
+  t.test(
+    'forceRefresh() closes instance and invokes onDomainChanged when DNS flips before updating host',
+    async t => {
+      let txtResponse = 'my-project:us-east1:primary-1';
+      let aResponse = ['10.0.0.1'];
+      let onDomainChangedCalls = 0;
+
+      const {CloudSQLInstance: MockedInstance} = t.mockRequire(
+        '../src/cloud-sql-instance',
+        {
+          '../src/crypto': {
+            generateKeys: async () => ({
+              publicKey: '-----BEGIN PUBLIC KEY-----',
+              privateKey: CLIENT_KEY,
+            }),
+          },
+          '../src/dns-lookup': {
+            async resolveTxtRecord() {
+              return [txtResponse];
+            },
+            async resolveCnameRecord() {
+              throw Object.assign(new Error('no cname'), {code: 'ENODATA'});
+            },
+            async resolveARecord() {
+              return aResponse;
+            },
+          },
+        }
+      );
+
+      const inst = await MockedInstance.getCloudSQLInstance({
+        ipType: IpAddressTypes.PUBLIC,
+        authType: AuthTypes.PASSWORD,
+        domainName: 'write.cluster.global.sql-psc.goog',
+        sqlAdminFetcher: fetcher,
+        failoverPeriod: 60000,
+        limitRateInterval: 10,
+        onDomainChanged: () => {
+          onDomainChangedCalls++;
+        },
+      });
+      t.after(() => inst.close());
+
+      t.equal(inst.host, '10.0.0.1');
+      t.equal(inst.isClosed(), false);
+
+      // Simulate failover: both TXT and A records switch to replica
+      txtResponse = 'my-project:us-west1:primary-2';
+      aResponse = ['10.0.0.2'];
+
+      await inst.forceRefresh();
+
+      t.equal(
+        inst.isClosed(),
+        true,
+        'forceRefresh should close old instance on domain change'
+      );
+      t.equal(
+        onDomainChangedCalls,
+        1,
+        'onDomainChanged should be invoked exactly once'
+      );
+      t.equal(
+        inst.host,
+        '10.0.0.1',
+        'old instance host must not be overwritten with new primary IP'
+      );
+    }
+  );
+
+  t.test(
+    'getCloudSQLInstance closes checkDomainID interval when initial refresh rejects',
+    async t => {
+      let txtCalls = 0;
+      const {CloudSQLInstance: MockedInstance} = t.mockRequire(
+        '../src/cloud-sql-instance',
+        {
+          '../src/dns-lookup': {
+            async resolveTxtRecord() {
+              txtCalls++;
+              return ['my-project:us-east1:primary-1'];
+            },
+            async resolveCnameRecord() {
+              throw Object.assign(new Error('no cname'), {code: 'ENODATA'});
+            },
+          },
+        }
+      );
+
+      await t.rejects(
+        MockedInstance.getCloudSQLInstance({
+          ipType: IpAddressTypes.PUBLIC,
+          authType: AuthTypes.PASSWORD,
+          domainName: 'write.cluster.global.sql-psc.goog',
+          failoverPeriod: 15,
+          sqlAdminFetcher: {
+            ...fetcher,
+            async getInstanceMetadata() {
+              throw new Error('initial admin api error');
+            },
+          },
+        }),
+        /initial admin api error/
+      );
+
+      const callsAtReject = txtCalls;
+      await new Promise(res => setTimeout(res, 45));
+      t.equal(
+        txtCalls,
+        callsAtReject,
+        'checkDomainID interval must be cleared on failed initial refresh'
+      );
+    }
+  );
+
+  t.test(
+    'forceRefresh() clears next on transient error before first establishedConnection so retries recover',
+    async t => {
+      let metadataCalls = 0;
+      let aRecord = ['10.0.0.1'];
+      const {CloudSQLInstance: MockedInstance} = t.mockRequire(
+        '../src/cloud-sql-instance',
+        {
+          '../src/crypto': {
+            generateKeys: async () => ({
+              publicKey: '-----BEGIN PUBLIC KEY-----',
+              privateKey: CLIENT_KEY,
+            }),
+          },
+          '../src/dns-lookup': {
+            async resolveTxtRecord() {
+              return ['my-project:us-east1:primary-2'];
+            },
+            async resolveCnameRecord() {
+              throw Object.assign(new Error('no cname'), {code: 'ENODATA'});
+            },
+            async resolveARecord() {
+              return aRecord;
+            },
+          },
+        }
+      );
+
+      const inst = await MockedInstance.getCloudSQLInstance({
+        ipType: IpAddressTypes.PUBLIC,
+        authType: AuthTypes.PASSWORD,
+        domainName: 'write.cluster.global.sql-psc.goog',
+        failoverPeriod: 60000,
+        limitRateInterval: 10,
+        sqlAdminFetcher: {
+          ...fetcher,
+          async getInstanceMetadata() {
+            metadataCalls++;
+            if (metadataCalls === 2) {
+              throw new Error('transient 503');
+            }
+            return fetcher.getInstanceMetadata();
+          },
+        },
+      });
+      t.after(() => inst.close());
+
+      // establishedConnection is still false (TXT flipped before A-record).
+      // First forceRefresh hits transient 503; next must be cleared.
+      await inst.forceRefresh();
+      t.equal(inst.host, '10.0.0.1');
+
+      // A-record now propagates and Admin API recovers; next forceRefresh must succeed.
+      aRecord = ['10.0.0.2'];
+      await inst.forceRefresh();
+      t.equal(inst.host, '10.0.0.2', 'subsequent forceRefresh must recover');
+    }
+  );
 });
