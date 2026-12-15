@@ -527,6 +527,11 @@ function setupConnectorModule(t) {
   const response = {
     instancesCreated: 0,
     resolveTxtResponse: 'project:region1:instance',
+    resolveAResponse: ['127.0.0.1'],
+    dialedSockets: [] as Array<{instanceId: string; host: string}>,
+    createdSockets: [] as EventEmitter[],
+    metadataDelayMs: 0,
+    metadataError: null as Error | null,
     Connector: null,
   };
   // mocks sql admin fetcher and generateKeys modules
@@ -534,16 +539,23 @@ function setupConnectorModule(t) {
   const {Connector} = t.mockRequire('../src/connector', {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
-        getInstanceMetadata() {
-          return Promise.resolve({
+        async getInstanceMetadata(info: {instanceId?: string}) {
+          if (response.metadataDelayMs > 0) {
+            await new Promise(res => setTimeout(res, response.metadataDelayMs));
+          }
+          if (response.metadataError) {
+            throw response.metadataError;
+          }
+          return {
             ipAddresses: {
-              public: '127.0.0.1',
+              public:
+                info?.instanceId === 'instance2' ? '127.0.0.2' : '127.0.0.1',
             },
             serverCaCert: {
               cert: CA_CERT,
               expirationTime: '2033-01-06T10:00:00.232Z',
             },
-          });
+          };
         }
         getEphemeralCertificate() {
           return Promise.resolve({
@@ -551,6 +563,33 @@ function setupConnectorModule(t) {
             expirationTime: '2033-01-06T10:00:00.232Z',
           });
         }
+      },
+    },
+    '../src/socket': {
+      ...require('../src/socket'),
+      getSocket(opts: {instanceInfo: {instanceId: string}; host: string}) {
+        response.dialedSockets.push({
+          instanceId: opts.instanceInfo.instanceId,
+          host: opts.host,
+        });
+        const sock = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          destroy() {
+            this.destroyed = true;
+            this.emit('close');
+          },
+          setKeepAlive() {
+            return this;
+          },
+          setNoDelay() {
+            return this;
+          },
+          connect() {
+            return this;
+          },
+        });
+        response.createdSockets.push(sock);
+        return sock;
       },
     },
     '../src/cloud-sql-instance': t.mockRequire('../src/cloud-sql-instance', {
@@ -567,6 +606,9 @@ function setupConnectorModule(t) {
         async resolveCnameRecord(): Promise<string> {
           throw Object.assign(new Error('CNAME not mocked'), {code: 'ENODATA'});
         },
+        async resolveARecord(): Promise<string[]> {
+          return response.resolveAResponse;
+        },
       },
     }),
     '../src/dns-lookup': {
@@ -575,6 +617,9 @@ function setupConnectorModule(t) {
       },
       async resolveCnameRecord(): Promise<string> {
         throw Object.assign(new Error('CNAME not mocked'), {code: 'ENODATA'});
+      },
+      async resolveARecord(): Promise<string[]> {
+        return response.resolveAResponse;
       },
     },
   });
@@ -700,6 +745,172 @@ t.test(
 
     t.same(oldInstance.isClosed(), true, 'old instance is closed');
     t.same(mockSocket.destroyed, true, 'old instance closed its sockets');
+
+    const newInstance = connector.instances.get(
+      'db.example.com-PASSWORD-PUBLIC'
+    ).instance;
+    t.same(
+      newInstance.instanceInfo.instanceId,
+      'instance2',
+      'cache entry should be replaced with new primary'
+    );
+    t.same(newInstance.isClosed(), false, 'new instance should be open');
+  }
+);
+
+t.test(
+  'Connector stream() reconnects to new primary after background DNS failover without calling getOptions again',
+  async t => {
+    const th = setupConnectorModule(t);
+    const connector = new th.Connector();
+    t.after(() => {
+      connector.close();
+    });
+
+    const driverOpts = await connector.getOptions({
+      ipType: 'PUBLIC',
+      authType: 'PASSWORD',
+      instanceConnectionName: 'write.cluster.global.sql-psc.goog',
+      failoverPeriod: 15,
+    });
+
+    // Initial connection uses instance1
+    driverOpts.stream();
+    t.same(th.dialedSockets.length, 1);
+    t.same(th.dialedSockets[0].instanceId, 'instance');
+    t.same(th.dialedSockets[0].host, '127.0.0.1');
+
+    // Simulate DNS failover to instance2
+    th.resolveTxtResponse = 'project:region2:instance2';
+    th.resolveAResponse = ['127.0.0.2'];
+    await new Promise(res => setTimeout(res, 60));
+
+    // Existing stream() closure must dial instance2 without re-calling getOptions()
+    driverOpts.stream();
+    t.same(th.dialedSockets.length, 2);
+    t.same(th.dialedSockets[1].instanceId, 'instance2');
+    t.same(th.dialedSockets[1].host, '127.0.0.2');
+  }
+);
+
+t.test(
+  'Connector socket error triggers immediate domain failover check without waiting for failoverPeriod',
+  async t => {
+    const th = setupConnectorModule(t);
+    const connector = new th.Connector();
+    t.after(() => {
+      connector.close();
+    });
+
+    const driverOpts = await connector.getOptions({
+      ipType: 'PUBLIC',
+      authType: 'PASSWORD',
+      domainName: 'db.example.com',
+      failoverPeriod: 60000, // very long timer to prove socket error triggers check
+    });
+
+    driverOpts.stream();
+    t.same(th.dialedSockets[0].instanceId, 'instance');
+
+    // DNS flips and active socket errors
+    th.resolveTxtResponse = 'project:region2:instance2';
+    th.resolveAResponse = ['127.0.0.2'];
+    // Attach a dummy error listener so EventEmitter does not throw
+    th.createdSockets[0].on('error', () => {});
+    th.createdSockets[0].emit('error', new Error('ECONNRESET'));
+
+    await new Promise(res => setTimeout(res, 40));
+
+    driverOpts.stream();
+    t.same(th.dialedSockets.length, 2);
+    t.same(th.dialedSockets[1].instanceId, 'instance2');
+    t.same(th.dialedSockets[1].host, '127.0.0.2');
+  }
+);
+
+t.test(
+  'Connector stream() returns async failing socket during pending reload and recovers after transient reload error',
+  async t => {
+    const th = setupConnectorModule(t);
+    const connector = new th.Connector();
+    t.after(() => {
+      connector.close();
+    });
+
+    const driverOpts = await connector.getOptions({
+      ipType: 'PUBLIC',
+      authType: 'PASSWORD',
+      domainName: 'db.example.com',
+      failoverPeriod: 15,
+    });
+
+    // Fail the first reload attempt transiently and add delay so reload is pending
+    th.resolveTxtResponse = 'project:region2:instance2';
+    th.resolveAResponse = ['127.0.0.2'];
+    th.metadataDelayMs = 40;
+    th.metadataError = new Error('transient admin api failure');
+
+    // Wait for checkDomainChanged to start the delayed reload
+    await new Promise(res => setTimeout(res, 25));
+
+    // Calling stream() while reload is pending must NOT throw synchronously
+    const pendingSock = driverOpts.stream();
+    const pendingErr = await new Promise<Error>(resolve => {
+      pendingSock.once('error', resolve);
+    });
+    t.match(pendingErr.message, /Refreshing connection info/);
+
+    // Wait for transient reload failure to settle
+    await new Promise(res => setTimeout(res, 40));
+
+    // Clear the transient error; next stream() call triggers retry and emits error asynchronously
+    th.metadataError = null;
+    th.metadataDelayMs = 10;
+    const retrySock = driverOpts.stream();
+    const retryErr = await new Promise<Error>(resolve => {
+      retrySock.once('error', resolve);
+    });
+    t.match(retryErr.message, /transient admin api failure/);
+
+    // Wait for retry reload to succeed
+    await new Promise(res => setTimeout(res, 40));
+
+    // Subsequent stream() dials instance2 cleanly
+    driverOpts.stream();
+    t.same(th.dialedSockets.length, 1);
+    t.same(th.dialedSockets[0].instanceId, 'instance2');
+    t.same(th.dialedSockets[0].host, '127.0.0.2');
+  }
+);
+
+t.test(
+  'Connector close() prevents background domain failover from spawning replacement instance',
+  async t => {
+    const th = setupConnectorModule(t);
+    const connector = new th.Connector();
+
+    await connector.getOptions({
+      ipType: 'PUBLIC',
+      authType: 'PASSWORD',
+      domainName: 'db.example.com',
+      failoverPeriod: 15,
+    });
+
+    const oldEntry = connector.instances.get('db.example.com-PASSWORD-PUBLIC');
+    connector.close();
+
+    th.resolveTxtResponse = 'project:region2:instance2';
+    await new Promise(res => setTimeout(res, 50));
+
+    const currentEntry = connector.instances.get(
+      'db.example.com-PASSWORD-PUBLIC'
+    );
+    t.equal(
+      currentEntry,
+      oldEntry,
+      'closed connector must not replace cache entry'
+    );
+    t.equal(oldEntry.instance.isClosed(), true);
   }
 );
 
