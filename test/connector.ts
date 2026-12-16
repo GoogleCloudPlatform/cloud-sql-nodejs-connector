@@ -20,6 +20,7 @@ import {v1beta4} from '@google-cloud/sql';
 import {Compute} from 'google-auth-library';
 import t from 'tap';
 import {Connector, ConnectorOptions, cooldownBackoff} from '../src/connector';
+import {telemetryConfig} from '../src/telemetry';
 import {setupCredentials} from './fixtures/setup-credentials';
 import {setUniverseDomainEnv} from './fixtures/setup-universe-domain';
 import {IpAddressTypes} from '../src/ip-addresses';
@@ -1827,6 +1828,17 @@ t.test(
         // gRPC SqlDataServiceClient instead of opening a gRPC channel.
         let clientOptions: Record<string, unknown> | undefined;
         let onStream = () => {};
+        const prevFactory = telemetryConfig.monitoringClientFactory;
+        const prevMeta = telemetryConfig.metadataFetcher;
+        telemetryConfig.monitoringClientFactory = () => {
+          throw new Error('no Cloud Monitoring client in unit tests');
+        };
+        telemetryConfig.metadataFetcher = async () => undefined;
+        t.teardown(() => {
+          telemetryConfig.monitoringClientFactory = prevFactory;
+          telemetryConfig.metadataFetcher = prevMeta;
+        });
+
         const {Connector} = t.mockRequire('../src/connector', {
           '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
             '@google-cloud/sql': {
@@ -1942,6 +1954,17 @@ t.test(
         server.close();
       });
 
+      const prevFactory = telemetryConfig.monitoringClientFactory;
+      const prevMeta = telemetryConfig.metadataFetcher;
+      telemetryConfig.monitoringClientFactory = () => {
+        throw new Error('no Cloud Monitoring client in unit tests');
+      };
+      telemetryConfig.metadataFetcher = async () => undefined;
+      t.teardown(() => {
+        telemetryConfig.monitoringClientFactory = prevFactory;
+        telemetryConfig.metadataFetcher = prevMeta;
+      });
+
       const {Connector} = t.mockRequire('../src/connector', {
         '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
           '@google-cloud/sql': {
@@ -2024,6 +2047,17 @@ t.test(
     t.test('authorized domain succeeds and caches metadata', async t => {
       let metadataCalls = 0;
       let tunnelStarts = 0;
+      const prevFactory = telemetryConfig.monitoringClientFactory;
+      const prevMeta = telemetryConfig.metadataFetcher;
+      telemetryConfig.monitoringClientFactory = () => {
+        throw new Error('no Cloud Monitoring client in unit tests');
+      };
+      telemetryConfig.metadataFetcher = async () => undefined;
+      t.teardown(() => {
+        telemetryConfig.monitoringClientFactory = prevFactory;
+        telemetryConfig.metadataFetcher = prevMeta;
+      });
+
       const {Connector} = t.mockRequire('../src/connector', {
         '../src/parse-instance-connection-name': {
           resolveInstanceName: async () => ({
@@ -2078,6 +2112,17 @@ t.test(
       'unauthorized domain is rejected before starting SqlDataClient',
       async t => {
         let tunnelStarts = 0;
+        const prevFactory = telemetryConfig.monitoringClientFactory;
+        const prevMeta = telemetryConfig.metadataFetcher;
+        telemetryConfig.monitoringClientFactory = () => {
+          throw new Error('no Cloud Monitoring client in unit tests');
+        };
+        telemetryConfig.metadataFetcher = async () => undefined;
+        t.teardown(() => {
+          telemetryConfig.monitoringClientFactory = prevFactory;
+          telemetryConfig.metadataFetcher = prevMeta;
+        });
+
         const {Connector} = t.mockRequire('../src/connector', {
           '../src/parse-instance-connection-name': {
             resolveInstanceName: async () => ({

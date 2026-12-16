@@ -30,6 +30,16 @@ import {CloudSQLConnectorError} from './errors';
 import {resolveInstanceName} from './parse-instance-connection-name';
 import {SqlDataClient} from './sql-data-client';
 import {InstanceConnectionInfo} from './instance-connection-info';
+import {
+  classifyDialError,
+  ComputePlatform,
+  CONNECT_ERROR,
+  CONNECT_SUCCESS,
+  detectDatabaseEngineType,
+  MetricAttributes,
+  MetricRecorder,
+  TelemetryManager,
+} from './telemetry';
 
 // These Socket types are subsets from nodejs definitely typed repo, ref:
 // https://github.com/DefinitelyTyped/DefinitelyTyped/blob/ae0fe42ff0e6e820e8ae324acf4f8e944aa1b2b7/types/node/v18/net.d.ts#L437
@@ -65,6 +75,9 @@ export declare interface ConnectionOptions {
   sqlDataKeepAliveTimeMs?: number;
   sqlDataKeepAliveTimeoutMs?: number;
   resourceExhaustedCooldownPeriod?: number;
+  enableBuiltInMetrics?: boolean;
+  applicationName?: string;
+  computePlatform?: ComputePlatform | string;
 }
 
 export declare interface SocketConnectionOptions extends ConnectionOptions {
@@ -303,6 +316,9 @@ export interface ConnectorOptions {
   sqlDataKeepAliveTimeMs?: number;
   sqlDataKeepAliveTimeoutMs?: number;
   resourceExhaustedCooldownPeriod?: number;
+  enableBuiltInMetrics?: boolean;
+  applicationName?: string;
+  computePlatform?: ComputePlatform | string;
 }
 
 const SQL_DATA_DOMAIN_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -320,6 +336,7 @@ export class Connector {
   private readonly sqlAdminFetcher: SQLAdminFetcher;
   private readonly localProxies: Set<Server>;
   private readonly sockets: Set<Socket>;
+  private readonly openCloseHooks = new Set<() => void>();
   private readonly sqlDataEndpoint?: string;
   private readonly universeDomain?: string;
   private readonly sqlDataStreamTimeout?: number;
@@ -334,6 +351,7 @@ export class Connector {
     CachedAuthoritativeDnsNames
   >();
   private readonly warnedCnFallbackKeys = new Set<string>();
+  public readonly telemetry: TelemetryManager;
 
   constructor(opts: ConnectorOptions = {}) {
     this.sqlAdminFetcher = new SQLAdminFetcher({
@@ -352,6 +370,36 @@ export class Connector {
     this.sqlDataKeepAliveTimeoutMs = opts.sqlDataKeepAliveTimeoutMs;
     this.resourceExhaustedCooldownPeriod =
       opts.resourceExhaustedCooldownPeriod ?? 5000;
+    this.telemetry = new TelemetryManager({
+      enableBuiltInMetrics: opts.enableBuiltInMetrics,
+      applicationName: opts.applicationName,
+      computePlatform: opts.computePlatform,
+      universeDomain: opts.universeDomain,
+      sqlAdminAPIEndpoint: opts.sqlAdminAPIEndpoint,
+      userAgent: opts.userAgent,
+      metricsAuth: this.sqlAdminFetcher.metricsAuth,
+      usedDefaultCredentials: this.sqlAdminFetcher.usedDefaultCredentials,
+    });
+  }
+
+  private recordDialFailure(
+    recorder: MetricRecorder,
+    authType: AuthTypes | undefined,
+    ipType: IpAddressTypes,
+    startTimeMs: number,
+    err: unknown,
+    isRefresh = false
+  ): void {
+    const [connectionPart, attemptStatus] = classifyDialError(err, isRefresh);
+    const attrs: MetricAttributes = {
+      authType,
+      ipType,
+      dialStatus: CONNECT_ERROR,
+      connectionPart,
+      attemptStatus,
+    };
+    recorder.recordConnectLatencies(attrs, Date.now() - startTimeMs);
+    recorder.recordOpenConnectionCount(attrs);
   }
 
   private getSqlDataState(connectionName: string): SqlDataState {
@@ -387,12 +435,20 @@ export class Connector {
       });
     }
 
+    const startTimeMs = Date.now();
+    await this.telemetry.ensureInitialized();
+
     const instanceInfo = await resolveInstanceName(
       opts.instanceConnectionName,
       opts.domainName,
       this.sqlAdminFetcher
     );
     const connectionName = `${instanceInfo.projectId}:${instanceInfo.regionId}:${instanceInfo.instanceId}`;
+    const recorder = this.telemetry.getRecorder(
+      instanceInfo.projectId,
+      instanceInfo.regionId,
+      instanceInfo.instanceId
+    );
 
     let ipType = opts.ipType || IpAddressTypes.PUBLIC;
 
@@ -404,11 +460,19 @@ export class Connector {
           this.sqlDataFallbackIpTypes.get(connectionName) ||
           (await this.getFallbackIpType(instanceInfo));
       } else if (state.cooldownUntil && Date.now() < state.cooldownUntil) {
-        throw new CloudSQLConnectorError({
+        const err = new CloudSQLConnectorError({
           message: `Resource exhausted: cooldown active for ${connectionName}`,
           code: 'ERESOURCEEXHAUSTED',
           errors: state.lastErr ? [state.lastErr] : [],
         });
+        this.recordDialFailure(
+          recorder,
+          opts.authType,
+          IpAddressTypes.SQL_DATA,
+          startTimeMs,
+          err
+        );
+        throw err;
       }
     }
 
@@ -418,24 +482,56 @@ export class Connector {
     };
 
     if (ipType === IpAddressTypes.SQL_DATA) {
-      if (instanceInfo.domainName) {
-        await this.verifySqlDataDomainName(instanceInfo);
+      try {
+        if (instanceInfo.domainName) {
+          await this.verifySqlDataDomainName(instanceInfo);
+        }
+        if (resolvedOpts.domainName) {
+          await instances.loadInstance(resolvedOpts);
+        }
+        return await this.developerEditionOptions(
+          connectionName,
+          instances,
+          resolvedOpts,
+          instanceInfo,
+          recorder
+        );
+      } catch (err) {
+        this.recordDialFailure(
+          recorder,
+          opts.authType,
+          IpAddressTypes.SQL_DATA,
+          startTimeMs,
+          err
+        );
+        throw err;
       }
-      if (resolvedOpts.domainName) {
-        await instances.loadInstance(resolvedOpts);
-      }
-      return await this.developerEditionOptions(
-        connectionName,
-        instances,
-        resolvedOpts,
-        instanceInfo
+    }
+
+    try {
+      await instances.loadInstance(resolvedOpts);
+    } catch (err) {
+      this.recordDialFailure(
+        recorder,
+        opts.authType,
+        ipType,
+        startTimeMs,
+        err,
+        true
+      );
+      throw err;
+    }
+
+    const loadedInstance = instances.getEntry(resolvedOpts)?.instance;
+    if (loadedInstance?.databaseVersion) {
+      recorder.setDatabaseEngine(
+        detectDatabaseEngineType(loadedInstance.databaseVersion)
       );
     }
 
-    await instances.loadInstance(resolvedOpts);
-
     return {
-      stream: () => this.createDirectSocket(instances, resolvedOpts),
+      stream: () =>
+        this.createDirectSocket(instances, resolvedOpts, instanceInfo),
     };
   }
 
@@ -503,15 +599,43 @@ export class Connector {
 
   private createDirectSocket(
     instances: CloudSQLInstanceMap,
-    opts: ConnectionOptions
+    opts: ConnectionOptions,
+    resolvedInstanceInfo?: InstanceConnectionInfo
   ): Socket {
-    if (instances.isClosed()) {
-      return createFailingSocket(
-        new CloudSQLConnectorError({
-          code: 'ERRCLOSED',
-          message: 'The connector was closed.',
-        })
+    const startTimeMs = Date.now();
+    const resolvedIpType = opts.ipType || IpAddressTypes.PUBLIC;
+    const getRec = (
+      info?: InstanceConnectionInfo,
+      dbVersion?: string
+    ): MetricRecorder | undefined => {
+      const target = info || resolvedInstanceInfo;
+      if (!target) {
+        return undefined;
+      }
+      return this.telemetry.getRecorder(
+        target.projectId,
+        target.regionId,
+        target.instanceId,
+        detectDatabaseEngineType(dbVersion)
       );
+    };
+
+    if (instances.isClosed()) {
+      const err = new CloudSQLConnectorError({
+        code: 'ERRCLOSED',
+        message: 'The connector was closed.',
+      });
+      const rec = getRec();
+      if (rec) {
+        this.recordDialFailure(
+          rec,
+          opts.authType,
+          resolvedIpType,
+          startTimeMs,
+          err
+        );
+      }
+      return createFailingSocket(err);
     }
 
     const entry = instances.getEntry(opts);
@@ -522,15 +646,26 @@ export class Connector {
       entry.instance?.isClosed?.()
     ) {
       instances.reloadInstance(opts);
-      return createFailingSocket(
+      const err =
         entry?.err ??
-          new CloudSQLConnectorError({
-            message: `Refreshing connection info for instance: ${
-              opts.instanceConnectionName || opts.domainName
-            }`,
-            code: 'ENOINSTANCEINFO',
-          })
-      );
+        new CloudSQLConnectorError({
+          message: `Refreshing connection info for instance: ${
+            opts.instanceConnectionName || opts.domainName
+          }`,
+          code: 'ENOINSTANCEINFO',
+        });
+      const rec = getRec();
+      if (rec) {
+        this.recordDialFailure(
+          rec,
+          opts.authType,
+          resolvedIpType,
+          startTimeMs,
+          err,
+          Boolean(entry?.err)
+        );
+      }
+      return createFailingSocket(err);
     }
 
     const cloudSqlInstance = instances.getInstance(opts);
@@ -547,6 +682,8 @@ export class Connector {
       dnsNames,
       databaseVersion,
     } = cloudSqlInstance;
+
+    const recorder = getRec(instanceInfo, databaseVersion);
 
     if (
       instanceInfo &&
@@ -571,22 +708,78 @@ export class Connector {
         onCnFallback: (domainName, icn) =>
           this.warnCnFallbackOnce(domainName, icn),
       });
-      tlsSocket.once('error', () => {
+
+      let connected = false;
+      let attemptRecorded = false;
+      let closeRecorded = false;
+      let openTimeMs = 0;
+      const okAttrs: MetricAttributes = {
+        authType: opts.authType,
+        ipType: resolvedIpType,
+        dialStatus: CONNECT_SUCCESS,
+        connectionPart: '',
+        attemptStatus: CONNECT_SUCCESS,
+      };
+
+      const recordClose = () => {
+        this.openCloseHooks.delete(recordClose);
+        if (connected && !closeRecorded && recorder) {
+          closeRecorded = true;
+          recorder.recordClosedConnection(okAttrs);
+          recorder.recordClosedConnectionCount(okAttrs);
+          recorder.recordConnectionDuration(
+            okAttrs,
+            (Date.now() - openTimeMs) / 1000
+          );
+        }
+      };
+
+      tlsSocket.once('error', err => {
         cloudSqlInstance.forceRefresh();
+        if (!attemptRecorded && recorder) {
+          attemptRecorded = true;
+          this.recordDialFailure(
+            recorder,
+            opts.authType,
+            resolvedIpType,
+            startTimeMs,
+            err
+          );
+        }
       });
       tlsSocket.once('secureConnect', async () => {
         cloudSqlInstance.setEstablishedConnection();
+        if (!attemptRecorded && recorder) {
+          attemptRecorded = true;
+          connected = true;
+          openTimeMs = Date.now();
+          this.openCloseHooks.add(recordClose);
+          recorder.recordOpenConnection(okAttrs);
+          recorder.recordConnectLatencies(okAttrs, openTimeMs - startTimeMs);
+          recorder.recordOpenConnectionCount(okAttrs);
+        }
       });
+      tlsSocket.once('close', recordClose);
 
       cloudSqlInstance.addSocket(tlsSocket);
 
       return tlsSocket;
     }
 
-    throw new CloudSQLConnectorError({
+    const badErr = new CloudSQLConnectorError({
       message: 'Invalid Cloud SQL Instance info',
       code: 'EBADINSTANCEINFO',
     });
+    if (recorder) {
+      this.recordDialFailure(
+        recorder,
+        opts.authType,
+        resolvedIpType,
+        startTimeMs,
+        badErr
+      );
+    }
+    throw badErr;
   }
 
   private warnCnFallbackOnce(
@@ -605,7 +798,8 @@ export class Connector {
     connectionName: string,
     instances: CloudSQLInstanceMap,
     opts: ConnectionOptions,
-    instanceInfo: InstanceConnectionInfo
+    instanceInfo: InstanceConnectionInfo,
+    recorder: MetricRecorder
   ): Promise<DriverOptions> {
     const state = this.getSqlDataState(connectionName);
     const cooldownPeriod =
@@ -622,7 +816,7 @@ export class Connector {
           ipType: fallbackIpType,
         };
         await instances.loadInstance(fallbackOpts);
-        return this.createDirectSocket(instances, fallbackOpts);
+        return this.createDirectSocket(instances, fallbackOpts, instanceInfo);
       };
 
       tunnel = new SqlDataClient({
@@ -668,18 +862,83 @@ export class Connector {
             ...opts,
             ipType: fallbackIpType,
           };
-          return this.createDirectSocket(instances, fallbackOpts);
+          return this.createDirectSocket(instances, fallbackOpts, instanceInfo);
         }
 
-        if (state.cooldownUntil && Date.now() < state.cooldownUntil) {
-          throw new CloudSQLConnectorError({
+        const dialStartMs = Date.now();
+        if (state.cooldownUntil && dialStartMs < state.cooldownUntil) {
+          const err = new CloudSQLConnectorError({
             message: `Resource exhausted: cooldown active for ${connectionName}`,
             code: 'ERESOURCEEXHAUSTED',
             errors: state.lastErr ? [state.lastErr] : [],
           });
+          this.recordDialFailure(
+            recorder,
+            opts.authType,
+            IpAddressTypes.SQL_DATA,
+            dialStartMs,
+            err
+          );
+          throw err;
         }
 
-        const socket = tunnel.connect();
+        let attemptRecorded = false;
+        let opened = false;
+        let closeRecorded = false;
+        let openTimeMs = 0;
+        const okAttrs: MetricAttributes = {
+          authType: opts.authType,
+          ipType: IpAddressTypes.SQL_DATA,
+          dialStatus: CONNECT_SUCCESS,
+          connectionPart: '',
+          attemptStatus: CONNECT_SUCCESS,
+        };
+        const recordSuccess = () => {
+          if (attemptRecorded) {
+            return;
+          }
+          attemptRecorded = true;
+          opened = true;
+          openTimeMs = Date.now();
+          this.openCloseHooks.add(recordClose);
+          recorder.recordOpenConnection(okAttrs);
+          recorder.recordConnectLatencies(okAttrs, openTimeMs - dialStartMs);
+          recorder.recordOpenConnectionCount(okAttrs);
+        };
+        const recordFailure = (err: Error) => {
+          if (attemptRecorded) {
+            return;
+          }
+          attemptRecorded = true;
+          this.recordDialFailure(
+            recorder,
+            opts.authType,
+            IpAddressTypes.SQL_DATA,
+            dialStartMs,
+            err
+          );
+        };
+        const recordClose = () => {
+          this.openCloseHooks.delete(recordClose);
+          recordSuccess();
+          if (!opened || closeRecorded) {
+            return;
+          }
+          closeRecorded = true;
+          recorder.recordClosedConnection(okAttrs);
+          recorder.recordClosedConnectionCount(okAttrs);
+          recorder.recordConnectionDuration(
+            okAttrs,
+            (Date.now() - openTimeMs) / 1000
+          );
+        };
+
+        const socket = tunnel.connect({
+          onSuccess: recordSuccess,
+          onInitialError: recordFailure,
+          onFallbackError: recordFailure,
+          onClose: recordClose,
+        });
         socket.setKeepAlive(true, 30 * 1000);
 
         if (opts.domainName) {
@@ -798,11 +1057,7 @@ export class Connector {
     });
   }
 
-  // Clear up the event loop from the internal cloud sql
-  // instances timeout callbacks that refreshs instance info.
-  //
-  // Also clear up any local proxy servers and socket connections.
-  close(): void {
+  private closeSyncResources(): void {
     this.instances.close();
     for (const instance of this.instances.values()) {
       // Instances whose initial refresh failed stay cached here, so this
@@ -822,6 +1077,30 @@ export class Connector {
     for (const tunnel of this.sqlDataTunnels.values()) {
       tunnel.close();
     }
+    for (const hook of [...this.openCloseHooks]) {
+      hook();
+    }
+    this.openCloseHooks.clear();
     this.sqlDataDnsNamesCache.clear();
+  }
+
+  // Clear up the event loop from the internal cloud sql
+  // instances timeout callbacks that refreshs instance info.
+  //
+  // Also clear up any local proxy servers and socket connections,
+  // and kick off a bounded best-effort flush of built-in metrics.
+  close(): void {
+    this.closeSyncResources();
+    void this.telemetry.shutdown();
+  }
+
+  // Close the connector and await the bounded final flush of built-in metrics.
+  async closeAsync(): Promise<void> {
+    this.closeSyncResources();
+    await this.telemetry.shutdown();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.closeAsync();
   }
 }

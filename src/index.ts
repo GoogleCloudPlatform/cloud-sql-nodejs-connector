@@ -23,6 +23,7 @@ import {
 } from './connector';
 import {IpAddressTypes} from './ip-addresses';
 import {AuthTypes} from './auth-types';
+import {ComputePlatform, parseComputePlatform} from './telemetry';
 
 export {
   Connector,
@@ -35,4 +36,5 @@ export {
 };
 export {IpAddressTypes};
 export {AuthTypes};
+export {ComputePlatform, parseComputePlatform};
 export {GoogleAuth, AuthClient} from 'google-auth-library';

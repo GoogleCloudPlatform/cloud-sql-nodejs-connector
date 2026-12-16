@@ -26,6 +26,13 @@ import {CloudSQLConnectorError} from './errors';
 const AUTH_TOKEN_LENGTH = 32;
 const DEFAULT_MAX_PENDING_AUTH_SOCKETS = 256;
 
+export interface SqlDataConnectionHooks {
+  onSuccess?: () => void;
+  onInitialError?: (err: Error) => void;
+  onFallbackError?: (err: Error) => void;
+  onClose?: () => void;
+}
+
 export interface SqlDataClientOptions {
   instanceConnectionName: string;
   auth: GoogleAuth<AuthClient>;
@@ -67,6 +74,7 @@ export class SqlDataClient {
   private client?: v1beta4.SqlDataServiceClient;
   private port?: number;
   private readonly authTokens = new Set<Buffer>();
+  private readonly tokenHooks = new Map<Buffer, SqlDataConnectionHooks>();
   private readonly pendingAuthSockets = new Set<net.Socket>();
   private readonly authTimeoutMs: number;
   private readonly maxPendingAuthSockets: number;
@@ -167,7 +175,7 @@ export class SqlDataClient {
   // a single-use token. The listener only proxies sockets created this way.
   // Throws ESQLDATANOTSTARTED if the listener has not been started or has been
   // closed.
-  connect(): net.Socket {
+  connect(hooks?: SqlDataConnectionHooks): net.Socket {
     if (this.port === undefined) {
       throw new CloudSQLConnectorError({
         message: 'SqlDataClient local listener is not running',
@@ -177,7 +185,11 @@ export class SqlDataClient {
     const socket = net.connect(this.port, '127.0.0.1');
     const token = randomBytes(AUTH_TOKEN_LENGTH);
     this.authTokens.add(token);
+    if (hooks) {
+      this.tokenHooks.set(token, hooks);
+    }
     socket.once('close', () => {
+      this.tokenHooks.delete(token);
       if (this.authTokens.delete(token) && this.authTokens.size === 0) {
         this.destroyPendingAuthSockets();
       }
@@ -226,7 +238,10 @@ export class SqlDataClient {
       socket.pause();
       socket.removeListener('data', onData);
       this.pendingAuthSockets.delete(socket);
-      if (!this.consumeToken(received.subarray(0, AUTH_TOKEN_LENGTH))) {
+      const tokenMatch = this.consumeToken(
+        received.subarray(0, AUTH_TOKEN_LENGTH)
+      );
+      if (!tokenMatch.matched) {
         socket.destroy();
         return;
       }
@@ -237,7 +252,9 @@ export class SqlDataClient {
       if (received.length > AUTH_TOKEN_LENGTH) {
         socket.unshift(received.subarray(AUTH_TOKEN_LENGTH));
       }
-      this.handleConnection(socket).catch(err => socket.destroy(err));
+      this.handleConnection(socket, tokenMatch.hooks).catch(err =>
+        socket.destroy(err)
+      );
       socket.resume();
     };
     socket.on('data', onData);
@@ -252,19 +269,25 @@ export class SqlDataClient {
 
   // consumeToken reports whether token was issued by connect() and not used
   // yet, and if so marks it as used.
-  private consumeToken(token: Buffer): boolean {
+  private consumeToken(token: Buffer): {
+    matched: boolean;
+    hooks?: SqlDataConnectionHooks;
+  } {
     for (const issued of this.authTokens) {
       if (timingSafeEqual(issued, token)) {
         this.authTokens.delete(issued);
-        return true;
+        const hooks = this.tokenHooks.get(issued);
+        this.tokenHooks.delete(issued);
+        return {matched: true, hooks};
       }
     }
-    return false;
+    return {matched: false};
   }
 
   async close(): Promise<void> {
     this.port = undefined;
     this.authTokens.clear();
+    this.tokenHooks.clear();
     this.pendingAuthSockets.clear();
     for (const socket of this.activeSockets) {
       socket.destroy();
@@ -290,12 +313,24 @@ export class SqlDataClient {
     }
   }
 
-  private async handleConnection(socket: net.Socket): Promise<void> {
+  private async handleConnection(
+    socket: net.Socket,
+    hooks?: SqlDataConnectionHooks
+  ): Promise<void> {
     let isFallback = false;
     let isEstablished = false;
     let isClosed = false;
     const clientBuffer: Buffer[] = [];
     let directSocket: net.Socket | undefined;
+    let closeNotified = false;
+    const notifyClose = () => {
+      if (closeNotified || isFallback) {
+        return;
+      }
+      closeNotified = true;
+      hooks?.onClose?.();
+    };
+    socket.once('close', notifyClose);
 
     const client = this.getClient();
 
@@ -329,6 +364,7 @@ export class SqlDataClient {
           isEstablished = true;
           clientBuffer.length = 0;
           this.onSuccess?.();
+          hooks?.onSuccess?.();
         }
         if (response.data && response.data.data) {
           const ok = socket.write(response.data.data);
@@ -378,6 +414,7 @@ export class SqlDataClient {
       ) {
         // FAILED_PRECONDITION: Instance does not support SQL_DATA.
         isFallback = true;
+        hooks?.onFallbackError?.(err);
         socket.pause();
         try {
           stream.destroy();
@@ -407,6 +444,9 @@ export class SqlDataClient {
           socket.destroy(directErr as Error);
         }
         return;
+      }
+      if (!isEstablished) {
+        hooks?.onInitialError?.(err);
       }
       if (err.code === grpc.status.RESOURCE_EXHAUSTED) {
         this.onResourceExhausted?.(err);

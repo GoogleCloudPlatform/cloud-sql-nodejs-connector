@@ -1,0 +1,425 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import * as grpc from '@grpc/grpc-js';
+import {protos} from '@google-cloud/monitoring';
+import t from 'tap';
+import {AuthTypes} from '../src/auth-types';
+import {CloudSQLConnectorError} from '../src/errors';
+import {IpAddressTypes} from '../src/ip-addresses';
+import {
+  authTypeValue,
+  classifyDialError,
+  ComputePlatform,
+  CONNECT_LATENCY_BUCKETS_MS,
+  CONNECT_SUCCESS,
+  CONNECTION_DURATION_BUCKETS_S,
+  detectComputePlatformFromEnv,
+  detectDatabaseEngineType,
+  formatRemediationHint,
+  ipTypeValue,
+  isDefaultUniverseEndpoint,
+  MONITORED_RESOURCE,
+  MONITORING_WRITE_SCOPE,
+  MonitoringClientLike,
+  parseClientRegionFromZone,
+  parseComputePlatform,
+  PART_CLIENT_TO_PROXY,
+  resetPermanentErrorWarningForTests,
+  ServiceTimeSeriesExporter,
+  STATUS_API_CALL_FAILED,
+  STATUS_AUTH_ERROR,
+  STATUS_DNS_LOOKUP_ERROR,
+  STATUS_REFRESH_FAILED_ERROR,
+  STATUS_RESOURCE_EXHAUSTED,
+  STATUS_UNKNOWN_ERROR,
+  STATUS_USER_ERROR,
+  telemetryConfig,
+  TelemetryProvider,
+  UNKNOWN_VALUE,
+} from '../src/telemetry';
+
+class FakeMonitoringClient implements MonitoringClientLike {
+  requests: protos.google.monitoring.v3.ICreateTimeSeriesRequest[] = [];
+  closed = false;
+  error?: Error;
+
+  async createServiceTimeSeries(
+    request: protos.google.monitoring.v3.ICreateTimeSeriesRequest
+  ): Promise<void> {
+    this.requests.push(request);
+    if (this.error) {
+      throw this.error;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+  }
+}
+
+t.test('exponential histogram bucket boundaries match Go spec', async t => {
+  t.equal(CONNECT_LATENCY_BUCKETS_MS.length, 20);
+  t.equal(CONNECT_LATENCY_BUCKETS_MS[0], 1);
+  t.equal(CONNECT_LATENCY_BUCKETS_MS[19], 300_000);
+  const latRatio =
+    CONNECT_LATENCY_BUCKETS_MS[1] / CONNECT_LATENCY_BUCKETS_MS[0];
+  for (let i = 1; i < CONNECT_LATENCY_BUCKETS_MS.length; i++) {
+    const ratio =
+      CONNECT_LATENCY_BUCKETS_MS[i] / CONNECT_LATENCY_BUCKETS_MS[i - 1];
+    t.ok(Math.abs(ratio - latRatio) < 1e-6, `latency ratio ${i}`);
+  }
+
+  t.equal(CONNECTION_DURATION_BUCKETS_S.length, 50);
+  t.equal(CONNECTION_DURATION_BUCKETS_S[0], 0.1);
+  t.equal(CONNECTION_DURATION_BUCKETS_S[49], 86_400);
+  const durRatio =
+    CONNECTION_DURATION_BUCKETS_S[1] / CONNECTION_DURATION_BUCKETS_S[0];
+  for (let i = 1; i < CONNECTION_DURATION_BUCKETS_S.length; i++) {
+    const ratio =
+      CONNECTION_DURATION_BUCKETS_S[i] / CONNECTION_DURATION_BUCKETS_S[i - 1];
+    t.ok(Math.abs(ratio - durRatio) < 1e-6, `duration ratio ${i}`);
+  }
+});
+
+t.test('parseComputePlatform and label helpers', async t => {
+  t.equal(parseComputePlatform(' GKE '), ComputePlatform.GKE);
+  t.equal(parseComputePlatform('AI_STUDIO'), ComputePlatform.AI_STUDIO);
+  t.throws(
+    () => parseComputePlatform('unknown_cloud'),
+    {code: 'EINVALIDOPTION'},
+    'rejects unknown platform'
+  );
+
+  t.equal(isDefaultUniverseEndpoint(undefined), true);
+  t.equal(isDefaultUniverseEndpoint('https://sqladmin.googleapis.com'), true);
+  t.equal(isDefaultUniverseEndpoint('https://googleapis.com'), true);
+  t.equal(isDefaultUniverseEndpoint('https://custom.example.com'), false);
+  t.equal(isDefaultUniverseEndpoint('https://notgoogleapis.com'), false);
+
+  t.equal(authTypeValue(AuthTypes.IAM), 'iam');
+  t.equal(authTypeValue(AuthTypes.PASSWORD), 'built_in');
+  t.equal(ipTypeValue(IpAddressTypes.PUBLIC), 'public');
+  t.equal(ipTypeValue(IpAddressTypes.PRIVATE), 'private');
+  t.equal(ipTypeValue(IpAddressTypes.PSC), 'psc');
+  t.equal(ipTypeValue(IpAddressTypes.SQL_DATA), 'sql_data');
+  t.equal(ipTypeValue(undefined), UNKNOWN_VALUE);
+
+  t.equal(detectDatabaseEngineType('MYSQL_8_0'), 'mysql');
+  t.equal(detectDatabaseEngineType('POSTGRES_16'), 'postgresql');
+  t.equal(detectDatabaseEngineType('SQLSERVER_2022'), 'sqlserver');
+  t.equal(detectDatabaseEngineType(undefined), UNKNOWN_VALUE);
+
+  t.equal(
+    parseClientRegionFromZone('projects/123/zones/us-central1-a'),
+    'us-central1'
+  );
+  t.equal(parseClientRegionFromZone(undefined), UNKNOWN_VALUE);
+});
+
+t.test('detectComputePlatformFromEnv priority order', async t => {
+  const keys = [
+    'KUBERNETES_SERVICE_HOST',
+    'K_SERVICE',
+    'GAE_SERVICE',
+    'FUNCTION_NAME',
+  ];
+  const saved: Record<string, string | undefined> = {};
+  for (const k of keys) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  t.teardown(() => {
+    for (const k of keys) {
+      if (saved[k] === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = saved[k];
+      }
+    }
+  });
+
+  t.equal(detectComputePlatformFromEnv(false), UNKNOWN_VALUE);
+  t.equal(detectComputePlatformFromEnv(true), ComputePlatform.GCE);
+  process.env.FUNCTION_NAME = 'fn';
+  t.equal(detectComputePlatformFromEnv(true), ComputePlatform.CLOUD_FUNCTIONS);
+  process.env.GAE_SERVICE = 'svc';
+  t.equal(detectComputePlatformFromEnv(true), ComputePlatform.APP_ENGINE);
+  process.env.K_SERVICE = 'run';
+  t.equal(detectComputePlatformFromEnv(true), ComputePlatform.CLOUD_RUN);
+  process.env.KUBERNETES_SERVICE_HOST = '10.0.0.1';
+  t.equal(detectComputePlatformFromEnv(true), ComputePlatform.GKE);
+});
+
+t.test('classifyDialError precedence', async t => {
+  t.same(classifyDialError(undefined), ['', CONNECT_SUCCESS]);
+  t.same(
+    classifyDialError(
+      new CloudSQLConnectorError({
+        message: 'cooldown',
+        code: 'ERESOURCEEXHAUSTED',
+      })
+    ),
+    [PART_CLIENT_TO_PROXY, STATUS_RESOURCE_EXHAUSTED]
+  );
+  t.same(classifyDialError({code: grpc.status.RESOURCE_EXHAUSTED}), [
+    PART_CLIENT_TO_PROXY,
+    STATUS_RESOURCE_EXHAUSTED,
+  ]);
+  t.same(classifyDialError({code: grpc.status.PERMISSION_DENIED}), [
+    PART_CLIENT_TO_PROXY,
+    STATUS_AUTH_ERROR,
+  ]);
+  t.same(classifyDialError({code: grpc.status.INVALID_ARGUMENT}), [
+    PART_CLIENT_TO_PROXY,
+    STATUS_API_CALL_FAILED,
+  ]);
+  t.same(classifyDialError({response: {status: 429}}), [
+    PART_CLIENT_TO_PROXY,
+    STATUS_RESOURCE_EXHAUSTED,
+  ]);
+  t.same(classifyDialError({response: {status: 403}}), [
+    PART_CLIENT_TO_PROXY,
+    STATUS_AUTH_ERROR,
+  ]);
+  t.same(
+    classifyDialError(
+      new CloudSQLConnectorError({message: 'bad', code: 'EINVALIDOPTION'})
+    ),
+    [PART_CLIENT_TO_PROXY, STATUS_USER_ERROR]
+  );
+  t.same(classifyDialError({code: 'ENOTFOUND'}), [
+    PART_CLIENT_TO_PROXY,
+    STATUS_DNS_LOOKUP_ERROR,
+  ]);
+  t.same(classifyDialError(new Error('refresh boom'), true), [
+    PART_CLIENT_TO_PROXY,
+    STATUS_REFRESH_FAILED_ERROR,
+  ]);
+  t.same(classifyDialError(new Error('unexpected')), [
+    UNKNOWN_VALUE,
+    STATUS_UNKNOWN_ERROR,
+  ]);
+});
+
+t.test(
+  'TelemetryProvider exports all 5 metrics with InstanceClient',
+  async t => {
+    const prevServiceName = process.env.OTEL_SERVICE_NAME;
+    const prevResAttrs = process.env.OTEL_RESOURCE_ATTRIBUTES;
+    process.env.OTEL_SERVICE_NAME = 'leaked-svc';
+    process.env.OTEL_RESOURCE_ATTRIBUTES = 'custom_key=leaked';
+    t.teardown(() => {
+      if (prevServiceName === undefined) {
+        delete process.env.OTEL_SERVICE_NAME;
+      } else {
+        process.env.OTEL_SERVICE_NAME = prevServiceName;
+      }
+      if (prevResAttrs === undefined) {
+        delete process.env.OTEL_RESOURCE_ATTRIBUTES;
+      } else {
+        process.env.OTEL_RESOURCE_ATTRIBUTES = prevResAttrs;
+      }
+    });
+
+    const client = new FakeMonitoringClient();
+    const provider = new TelemetryProvider({
+      projectId: 'my-project',
+      clientUid: 'uid-node-1',
+      applicationName: 'checkout-api',
+      clientRegion: 'us-central1',
+      computePlatform: ComputePlatform.CLOUD_RUN,
+      connectorVersion: '1.13.2',
+      monitoringClient: client,
+      exportIntervalMs: 60_000,
+    });
+
+    const rec = provider.createRecorder(
+      'my-project',
+      'us-east1',
+      'my-instance',
+      'postgresql'
+    );
+    const attrs = {
+      authType: AuthTypes.IAM,
+      ipType: IpAddressTypes.PRIVATE,
+      dialStatus: CONNECT_SUCCESS,
+      connectionPart: '',
+      attemptStatus: CONNECT_SUCCESS,
+    };
+    rec.recordOpenConnection(attrs);
+    rec.recordConnectLatencies(attrs, 35);
+    rec.recordOpenConnectionCount(attrs);
+    rec.recordClosedConnection(attrs);
+    rec.recordClosedConnectionCount(attrs);
+    rec.recordConnectionDuration(attrs, 8.2);
+
+    await provider.shutdown();
+    t.equal(
+      client.closed,
+      false,
+      'provider shutdown does not close shared client'
+    );
+
+    const byType = new Map<string, protos.google.monitoring.v3.ITimeSeries>();
+    for (const req of client.requests) {
+      t.equal(req.name, 'projects/my-project');
+      for (const ts of req.timeSeries || []) {
+        if (ts.metric?.type) {
+          byType.set(ts.metric.type, ts);
+        }
+      }
+    }
+
+    t.equal(byType.size, 5, 'all 5 metrics exported');
+    for (const ts of byType.values()) {
+      t.equal(ts.resource?.type, MONITORED_RESOURCE);
+      t.same(ts.resource?.labels, {
+        resource_container: 'my-project',
+        resource_id: 'my-project:my-instance',
+        client_uid: 'uid-node-1',
+        application_name: 'checkout-api',
+        region: 'us-east1',
+        client_region: 'us-central1',
+        compute_platform: 'cloud_run',
+        connector_type: 'nodejs',
+        connector_version: '1.13.2',
+        database_engine_type: 'postgresql',
+      });
+      t.notOk(ts.metric?.labels?.['service.name']);
+      t.notOk(ts.metric?.labels?.['custom_key']);
+    }
+
+    const openCount = byType.get(
+      'cloudsql.googleapis.com/client/connector/open_connection_count'
+    );
+    t.same(openCount?.metric?.labels, {
+      instance_auth_type: 'iam',
+      instance_ip_type: 'private',
+      connection_part: '',
+      status: 'success',
+    });
+    t.equal(openCount?.points?.[0].value?.int64Value, 1);
+
+    const openGauge = byType.get(
+      'cloudsql.googleapis.com/client/connector/open_connections'
+    );
+    t.equal(
+      openGauge?.metricKind,
+      protos.google.api.MetricDescriptor.MetricKind.GAUGE
+    );
+    t.equal(openGauge?.points?.[0].value?.int64Value, 0);
+
+    const lat = byType.get(
+      'cloudsql.googleapis.com/client/connector/connect_latencies'
+    );
+    t.same(
+      lat?.points?.[0].value?.distributionValue?.bucketOptions?.explicitBuckets
+        ?.bounds,
+      CONNECT_LATENCY_BUCKETS_MS
+    );
+
+    const dur = byType.get(
+      'cloudsql.googleapis.com/client/connector/connection_durations'
+    );
+    t.same(
+      dur?.points?.[0].value?.distributionValue?.bucketOptions?.explicitBuckets
+        ?.bounds,
+      CONNECTION_DURATION_BUCKETS_S
+    );
+  }
+);
+
+t.test(
+  'permanent export error warns once and backs off, benign errors do not',
+  async t => {
+    resetPermanentErrorWarningForTests();
+    const warnings: string[] = [];
+    const prevWarn = telemetryConfig.warnFn;
+    telemetryConfig.warnFn = (msg: string) => warnings.push(msg);
+    t.teardown(() => {
+      telemetryConfig.warnFn = prevWarn;
+      resetPermanentErrorWarningForTests();
+    });
+
+    const client = new FakeMonitoringClient();
+    const exporter = new ServiceTimeSeriesExporter(
+      'my-project',
+      client,
+      'sa@my-project.iam.gserviceaccount.com'
+    );
+
+    const permErr = Object.assign(new Error('Permission denied\ndetails'), {
+      code: grpc.status.PERMISSION_DENIED,
+    });
+    exporter.handleError(permErr, Date.now() + 10_000);
+    exporter.handleError(permErr, Date.now() + 10_000);
+
+    t.equal(warnings.length, 1, 'warns at most once per process');
+    t.ok(warnings[0].includes('roles/monitoring.metricWriter'));
+    t.ok(warnings[0].includes('sa@my-project.iam.gserviceaccount.com'));
+    t.ok(warnings[0].includes('enableBuiltInMetrics: false'));
+    t.notOk(warnings[0].includes('\n'), 'single-line warning');
+    t.ok(
+      exporter.getBackoffMsForTests() >=
+        telemetryConfig.permanentInitialBackoffMs
+    );
+
+    // Remediation variants.
+    t.ok(
+      formatRemediationHint(
+        Object.assign(new Error('insufficient authentication scopes'), {
+          code: grpc.status.PERMISSION_DENIED,
+        }),
+        'p1',
+        ''
+      ).includes(MONITORING_WRITE_SCOPE)
+    );
+    t.ok(
+      formatRemediationHint(
+        Object.assign(new Error('SERVICE_DISABLED'), {
+          code: grpc.status.PERMISSION_DENIED,
+        }),
+        'p1',
+        ''
+      ).includes('monitoring.googleapis.com')
+    );
+    t.ok(
+      formatRemediationHint(
+        Object.assign(new Error('universe domain mismatch'), {
+          code: grpc.status.UNAUTHENTICATED,
+        }),
+        'p1',
+        ''
+      ).includes('universeDomain')
+    );
+
+    // Benign write-too-frequent and cancel errors do not back off.
+    const exporter2 = new ServiceTimeSeriesExporter('my-project', client);
+    exporter2.handleError(
+      Object.assign(
+        new Error(
+          'One or more points were written more frequently than the maximum sampling period'
+        ),
+        {code: grpc.status.FAILED_PRECONDITION}
+      ),
+      Date.now() + 10_000
+    );
+    exporter2.handleError(
+      Object.assign(new Error('cancelled'), {code: grpc.status.CANCELLED}),
+      Date.now() + 10_000
+    );
+    t.equal(exporter2.getBackoffMsForTests(), 0);
+  }
+);

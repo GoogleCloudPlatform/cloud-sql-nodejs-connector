@@ -14,6 +14,7 @@
 
 import {resolve} from 'node:path';
 import nock from 'nock';
+import {telemetryConfig} from '../../src/telemetry';
 
 export function setupCredentials(test: Tap.Test): void {
   const path = test.testdir({
@@ -25,9 +26,17 @@ export function setupCredentials(test: Tap.Test): void {
     }),
   });
   const creds = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  const prevFactory = telemetryConfig.monitoringClientFactory;
+  const prevMeta = telemetryConfig.metadataFetcher;
   process.env.GOOGLE_APPLICATION_CREDENTIALS = resolve(path, 'credentials');
+  telemetryConfig.monitoringClientFactory = () => {
+    throw new Error('no Cloud Monitoring client in unit tests');
+  };
+  telemetryConfig.metadataFetcher = async () => undefined;
   test.teardown(() => {
     process.env.GOOGLE_APPLICATION_CREDENTIALS = creds;
+    telemetryConfig.monitoringClientFactory = prevFactory;
+    telemetryConfig.metadataFetcher = prevMeta;
   });
 
   nock('https://oauth2.googleapis.com')
