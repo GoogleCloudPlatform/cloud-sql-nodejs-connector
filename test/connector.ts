@@ -17,7 +17,7 @@ import {AddressInfo, createServer, Socket} from 'node:net';
 import {Duplex} from 'node:stream';
 import * as grpc from '@grpc/grpc-js';
 import {v1beta4} from '@google-cloud/sql';
-import {Compute} from 'google-auth-library';
+import {AuthClient} from 'google-auth-library';
 import t from 'tap';
 import {Connector, ConnectorOptions, cooldownBackoff} from '../src/connector';
 import {telemetryConfig} from '../src/telemetry';
@@ -1924,19 +1924,37 @@ t.test(
       },
     ];
 
+    class UniverseAuthClient extends AuthClient {
+      readonly universeDomain: string;
+      constructor(universeDomain: string) {
+        super();
+        this.universeDomain = universeDomain;
+      }
+      async getAccessToken() {
+        return {token: 'test-token', res: null};
+      }
+      async getRequestHeaders() {
+        return new Headers({Authorization: 'Bearer test-token'});
+      }
+      async request(): Promise<never> {
+        throw new Error('unexpected request');
+      }
+    }
+
     // The real gRPC client, with plaintext credentials for the loopback
-    // endpoint.
+    // endpoint while still running google-gax's universe domain validation.
     class LoopbackSqlDataServiceClient extends v1beta4.SqlDataServiceClient {
       constructor(
         opts: ConstructorParameters<typeof v1beta4.SqlDataServiceClient>[0]
       ) {
-        super({...opts, sslCreds: grpc.credentials.createInsecure()});
+        super(opts);
+        this._gaxGrpc._getCredentials = async () =>
+          grpc.credentials.createInsecure();
       }
     }
 
     // Starts a connector whose SQL Data endpoint is a plain TCP server that
-    // counts connection attempts. The credentials are GCE metadata server
-    // credentials, which report googleapis.com unless a universe is set.
+    // counts connection attempts.
     const setup = async (
       t: Tap.Test,
       connectorOpts: ConnectorOptions,
@@ -1974,7 +1992,7 @@ t.test(
       });
       const connector = new Connector({
         ...connectorOpts,
-        auth: new Compute({universeDomain: credentialUniverse}),
+        auth: new UniverseAuthClient(credentialUniverse),
         sqlDataEndpoint: `127.0.0.1:${(server.address() as AddressInfo).port}`,
       });
       t.teardown(() => connector.close());

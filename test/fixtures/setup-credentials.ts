@@ -34,7 +34,11 @@ export function setupCredentials(test: Tap.Test): void {
   };
   telemetryConfig.metadataFetcher = async () => undefined;
   test.teardown(() => {
-    process.env.GOOGLE_APPLICATION_CREDENTIALS = creds;
+    if (creds === undefined) {
+      delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    } else {
+      process.env.GOOGLE_APPLICATION_CREDENTIALS = creds;
+    }
     telemetryConfig.monitoringClientFactory = prevFactory;
     telemetryConfig.metadataFetcher = prevMeta;
   });

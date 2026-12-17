@@ -13,6 +13,9 @@
 // limitations under the License.
 
 import {EventEmitter} from 'node:events';
+import {Duplex} from 'node:stream';
+import * as grpc from '@grpc/grpc-js';
+import {GoogleAuth} from 'google-auth-library';
 import t from 'tap';
 import {AuthTypes} from '../src/auth-types';
 import {Connector} from '../src/connector';
@@ -21,22 +24,25 @@ import {
   ComputePlatform,
   MetricAttributes,
   MetricRecorder,
+  STATUS_AUTH_ERROR,
+  STATUS_REFRESH_FAILED_ERROR,
   STATUS_RESOURCE_EXHAUSTED,
+  TelemetryManager,
 } from '../src/telemetry';
 import {CA_CERT, CLIENT_CERT, CLIENT_KEY} from './fixtures/certs';
 import {setupCredentials} from './fixtures/setup-credentials';
 
+function getTelemetry(connector: Connector): TelemetryManager {
+  return (connector as unknown as {telemetry: TelemetryManager}).telemetry;
+}
+
 class CountingRecorder implements MetricRecorder {
-  engine = 'unknown';
   openConnections = 0;
   openCount: MetricAttributes[] = [];
   closedCount: MetricAttributes[] = [];
   latencies: Array<{attrs: MetricAttributes; ms: number}> = [];
   durations: Array<{attrs: MetricAttributes; s: number}> = [];
 
-  setDatabaseEngine(engine: string): void {
-    this.engine = engine;
-  }
   recordOpenConnection(): void {
     this.openConnections += 1;
   }
@@ -61,41 +67,41 @@ t.test('default metrics gating for universe and custom endpoints', async t => {
   setupCredentials(t);
 
   const cDefault = new Connector();
-  t.equal(cDefault.telemetry.enabled, true);
+  t.equal(getTelemetry(cDefault).enabled, true);
   await cDefault.closeAsync();
 
   const cOff = new Connector({enableBuiltInMetrics: false});
-  t.equal(cOff.telemetry.enabled, false);
+  t.equal(getTelemetry(cOff).enabled, false);
   await cOff.closeAsync();
 
   const cCustom = new Connector({
     sqlAdminAPIEndpoint: 'https://custom.internal.example',
   });
-  t.equal(cCustom.telemetry.enabled, false);
+  t.equal(getTelemetry(cCustom).enabled, false);
   await cCustom.closeAsync();
 
   const cCustomOn = new Connector({
     sqlAdminAPIEndpoint: 'https://custom.internal.example',
     enableBuiltInMetrics: true,
   });
-  t.equal(cCustomOn.telemetry.enabled, true);
+  t.equal(getTelemetry(cCustomOn).enabled, true);
   await cCustomOn.closeAsync();
 
   const cGapi = new Connector({
     sqlAdminAPIEndpoint: 'https://staging-sqladmin.sandbox.googleapis.com',
   });
-  t.equal(cGapi.telemetry.enabled, true);
+  t.equal(getTelemetry(cGapi).enabled, true);
   await cGapi.closeAsync();
 
   const cTpc = new Connector({universeDomain: 'example-universe.com'});
-  t.equal(cTpc.telemetry.enabled, false);
+  t.equal(getTelemetry(cTpc).enabled, false);
   await cTpc.closeAsync();
 
   const cTpcOn = new Connector({
     universeDomain: 'example-universe.com',
     enableBuiltInMetrics: true,
   });
-  t.equal(cTpcOn.telemetry.enabled, true);
+  t.equal(getTelemetry(cTpcOn).enabled, true);
   await cTpcOn.closeAsync();
 });
 
@@ -106,8 +112,8 @@ t.test('computePlatform validation and applicationName', async t => {
     applicationName: 'payments-api',
     computePlatform: ComputePlatform.GKE,
   });
-  t.equal(c.telemetry.applicationName, 'payments-api');
-  t.equal(c.telemetry.configuredComputePlatform, ComputePlatform.GKE);
+  t.equal(getTelemetry(c).applicationName, 'payments-api');
+  t.equal(getTelemetry(c).configuredComputePlatform, ComputePlatform.GKE);
   await c.closeAsync();
 
   t.throws(
@@ -172,7 +178,7 @@ t.test(
 
     const connector = new MockConnector();
     const rec = new CountingRecorder();
-    connector.telemetry.setRecorderForTests(
+    getTelemetry(connector).setRecorderForTests(
       'my-project:us-east1:my-instance',
       rec
     );
@@ -182,7 +188,6 @@ t.test(
       ipType: IpAddressTypes.PUBLIC,
       authType: AuthTypes.IAM,
     });
-    t.equal(rec.engine, 'postgresql');
 
     driverOpts.stream();
     fakeSocket.emit('secureConnect');
@@ -201,12 +206,97 @@ t.test(
   }
 );
 
+t.test(
+  'openCloseHooks drain on closeAsync and Symbol.asyncDispose',
+  async t => {
+    setupCredentials(t);
+
+    for (const method of ['closeAsync', 'asyncDispose'] as const) {
+      const fakeSocket = new EventEmitter() as unknown as {
+        once: EventEmitter['once'];
+        emit: EventEmitter['emit'];
+        destroy: () => void;
+      };
+      fakeSocket.destroy = () => {};
+
+      const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+        '../src/sqladmin-fetcher': {
+          CONNECTOR_VERSION: '1.13.2',
+          SQLAdminFetcher: class {
+            usedDefaultCredentials = false;
+            metricsAuth = {};
+            adminAuth = {};
+            getInstanceMetadata() {
+              return Promise.resolve({
+                ipAddresses: {public: '127.0.0.1'},
+                serverCaCert: {
+                  cert: CA_CERT,
+                  expirationTime: '2033-01-06T10:00:00.232Z',
+                },
+                serverCaMode: 'GOOGLE_MANAGED_INTERNAL_CA',
+                dnsName: '',
+                databaseVersion: 'POSTGRES_16',
+              });
+            }
+            getEphemeralCertificate() {
+              return Promise.resolve({
+                cert: CLIENT_CERT,
+                expirationTime: '2033-01-06T10:00:00.232Z',
+              });
+            }
+          },
+        },
+        '../src/cloud-sql-instance': t.mockRequire(
+          '../src/cloud-sql-instance',
+          {
+            '../src/crypto': {
+              generateKeys: async () => ({
+                publicKey: '-----BEGIN PUBLIC KEY-----',
+                privateKey: CLIENT_KEY,
+              }),
+            },
+          }
+        ),
+        '../src/socket': {
+          ...t.mockRequire('../src/socket', {}),
+          getSocket: () => fakeSocket,
+        },
+      });
+
+      const connector = new MockConnector();
+      const rec = new CountingRecorder();
+      getTelemetry(connector).setRecorderForTests(
+        'my-project:us-east1:my-instance',
+        rec
+      );
+
+      const driverOpts = await connector.getOptions({
+        instanceConnectionName: 'my-project:us-east1:my-instance',
+        ipType: IpAddressTypes.PUBLIC,
+      });
+      driverOpts.stream();
+      fakeSocket.emit('secureConnect');
+      t.equal(rec.openConnections, 1, `${method}: opened`);
+
+      // Close connector without emitting socket 'close' first.
+      if (method === 'closeAsync') {
+        await connector.closeAsync();
+      } else {
+        await connector[Symbol.asyncDispose]();
+      }
+      t.equal(rec.openConnections, 0, `${method}: drained open_connections`);
+      t.equal(rec.closedCount.length, 1, `${method}: recorded closed count`);
+      t.equal(rec.durations.length, 1, `${method}: recorded duration`);
+    }
+  }
+);
+
 t.test('SQL Data cooldown records resource_exhausted failure', async t => {
   setupCredentials(t);
 
   const connector = new Connector();
   const rec = new CountingRecorder();
-  connector.telemetry.setRecorderForTests(
+  getTelemetry(connector).setRecorderForTests(
     'my-project:us-east1:my-instance',
     rec
   );
@@ -240,3 +330,184 @@ t.test('SQL Data cooldown records resource_exhausted failure', async t => {
 
   connector.close();
 });
+
+t.test(
+  'SQL Data terminateSession on first frame records error, not success',
+  async t => {
+    setupCredentials(t);
+
+    let activeStream: Duplex | undefined;
+    const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
+        '@google-cloud/sql': {
+          v1beta4: {
+            SqlDataServiceClient: class {
+              async initialize() {}
+              streamSqlData() {
+                activeStream = new Duplex({
+                  objectMode: true,
+                  write(_chunk, _encoding, callback) {
+                    callback();
+                  },
+                  read() {},
+                });
+                return activeStream;
+              }
+              async close() {}
+            },
+          },
+        },
+      }),
+    });
+
+    const connector = new MockConnector({auth: new GoogleAuth()});
+    const rec = new CountingRecorder();
+    getTelemetry(connector).setRecorderForTests(
+      'my-project:us-east1:my-instance',
+      rec
+    );
+
+    const driverOpts = await connector.getOptions({
+      instanceConnectionName: 'my-project:us-east1:my-instance',
+      ipType: IpAddressTypes.SQL_DATA,
+    });
+    const sock = driverOpts.stream();
+    sock.on('error', () => {});
+
+    // Wait for streamSqlData to be opened by the local proxy.
+    for (let i = 0; i < 50 && !activeStream; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    t.ok(activeStream, 'SQL Data stream created');
+
+    const closed = new Promise<void>(resolve => sock.once('close', resolve));
+    activeStream!.push({
+      terminateSession: {
+        status: {
+          code: grpc.status.PERMISSION_DENIED,
+          message: 'denied before start',
+        },
+      },
+    });
+    await closed;
+    await connector.closeAsync();
+
+    t.equal(rec.openConnections, 0, 'open_connections stays 0');
+    t.equal(rec.openCount.length, 1, 'recorded single failed dial attempt');
+    t.equal(
+      rec.openCount[0].attemptStatus,
+      STATUS_AUTH_ERROR,
+      'classified terminateSession gRPC PERMISSION_DENIED as auth_error'
+    );
+    t.equal(rec.closedCount.length, 0, 'did not record closed count');
+  }
+);
+
+t.test(
+  'SQL Data close tearing down unestablished socket does not fabricate success',
+  async t => {
+    setupCredentials(t);
+
+    let activeStream: Duplex | undefined;
+    const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
+        '@google-cloud/sql': {
+          v1beta4: {
+            SqlDataServiceClient: class {
+              async initialize() {}
+              streamSqlData() {
+                activeStream = new Duplex({
+                  objectMode: true,
+                  write(_chunk, _encoding, callback) {
+                    callback();
+                  },
+                  read() {},
+                });
+                return activeStream;
+              }
+              async close() {}
+            },
+          },
+        },
+      }),
+    });
+
+    const connector = new MockConnector({auth: new GoogleAuth()});
+    const rec = new CountingRecorder();
+    getTelemetry(connector).setRecorderForTests(
+      'my-project:us-east1:my-instance',
+      rec
+    );
+
+    const driverOpts = await connector.getOptions({
+      instanceConnectionName: 'my-project:us-east1:my-instance',
+      ipType: IpAddressTypes.SQL_DATA,
+    });
+    const sock = driverOpts.stream();
+    sock.on('error', () => {});
+
+    for (let i = 0; i < 50 && !activeStream; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    t.ok(activeStream, 'SQL Data stream created');
+
+    // Close connector before any server frame arrives.
+    await connector.closeAsync();
+
+    t.equal(rec.openConnections, 0);
+    t.equal(rec.openCount.length, 0, 'no fabricated success dial on teardown');
+    t.equal(rec.closedCount.length, 0);
+  }
+);
+
+t.test(
+  'SQL Data fallback getFallbackIpType failure records refresh_failed_error',
+  async t => {
+    setupCredentials(t);
+
+    const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/sqladmin-fetcher': {
+        CONNECTOR_VERSION: '1.13.2',
+        SQLAdminFetcher: class {
+          usedDefaultCredentials = false;
+          metricsAuth = {};
+          adminAuth = {};
+          getInstanceMetadata() {
+            return Promise.reject(new Error('admin metadata failed'));
+          }
+        },
+      },
+    });
+
+    const connector = new MockConnector();
+    const rec = new CountingRecorder();
+    getTelemetry(connector).setRecorderForTests(
+      'my-project:us-east1:my-instance',
+      rec
+    );
+    const states = (
+      connector as unknown as {
+        sqlDataStates: Map<
+          string,
+          {allowed: boolean; cooldownUntil: number; backoffCounter: number}
+        >;
+      }
+    ).sqlDataStates;
+    states.set('my-project:us-east1:my-instance', {
+      allowed: false,
+      cooldownUntil: 0,
+      backoffCounter: 0,
+    });
+
+    await t.rejects(
+      connector.getOptions({
+        instanceConnectionName: 'my-project:us-east1:my-instance',
+        ipType: IpAddressTypes.SQL_DATA,
+      }),
+      /admin metadata failed/
+    );
+    t.equal(rec.openCount.length, 1);
+    t.equal(rec.openCount[0].attemptStatus, STATUS_REFRESH_FAILED_ERROR);
+    await connector.closeAsync();
+  }
+);

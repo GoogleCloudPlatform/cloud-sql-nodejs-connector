@@ -14,10 +14,12 @@
 
 import * as grpc from '@grpc/grpc-js';
 import {protos} from '@google-cloud/monitoring';
+import {GoogleAuth, JWT} from 'google-auth-library';
 import t from 'tap';
 import {AuthTypes} from '../src/auth-types';
 import {CloudSQLConnectorError} from '../src/errors';
 import {IpAddressTypes} from '../src/ip-addresses';
+import {CONNECTOR_VERSION, SQLAdminFetcher} from '../src/sqladmin-fetcher';
 import {
   authTypeValue,
   classifyDialError,
@@ -46,6 +48,7 @@ import {
   STATUS_UNKNOWN_ERROR,
   STATUS_USER_ERROR,
   telemetryConfig,
+  TelemetryManager,
   TelemetryProvider,
   UNKNOWN_VALUE,
 } from '../src/telemetry';
@@ -194,8 +197,33 @@ t.test('classifyDialError precedence', async t => {
     STATUS_AUTH_ERROR,
   ]);
   t.same(
+    classifyDialError({
+      response: {status: 403},
+      errors: [{reason: 'rateLimitExceeded'}],
+    }),
+    [PART_CLIENT_TO_PROXY, STATUS_RESOURCE_EXHAUSTED]
+  );
+  t.same(
+    classifyDialError({
+      response: {
+        status: 403,
+        data: {error: {errors: [{reason: 'quotaExceeded'}]}},
+      },
+    }),
+    [PART_CLIENT_TO_PROXY, STATUS_RESOURCE_EXHAUSTED]
+  );
+  t.same(
     classifyDialError(
       new CloudSQLConnectorError({message: 'bad', code: 'EINVALIDOPTION'})
+    ),
+    [PART_CLIENT_TO_PROXY, STATUS_USER_ERROR]
+  );
+  t.same(
+    classifyDialError(
+      new CloudSQLConnectorError({
+        message: 'bad icn',
+        code: 'EBADCONNECTIONNAME',
+      })
     ),
     [PART_CLIENT_TO_PROXY, STATUS_USER_ERROR]
   );
@@ -207,6 +235,22 @@ t.test('classifyDialError precedence', async t => {
     PART_CLIENT_TO_PROXY,
     STATUS_REFRESH_FAILED_ERROR,
   ]);
+  for (const code of [
+    'ENOSQLADMIN',
+    'ENOSQLADMINREGION',
+    'EBADSQLADMINREGION',
+    'ENOSQLADMINEPH',
+    'ENOACCESSTOKEN',
+    'ENOSQLADMINRESOLVE',
+    'EPARSESQLADMINEPH',
+    'ENOINSTANCEINFO',
+  ]) {
+    t.same(
+      classifyDialError(new CloudSQLConnectorError({message: code, code})),
+      [PART_CLIENT_TO_PROXY, STATUS_REFRESH_FAILED_ERROR],
+      `classifies ${code} as refresh_failed_error`
+    );
+  }
   t.same(classifyDialError(new Error('unexpected')), [
     UNKNOWN_VALUE,
     STATUS_UNKNOWN_ERROR,
@@ -386,14 +430,31 @@ t.test(
         ''
       ).includes(MONITORING_WRITE_SCOPE)
     );
-    t.ok(
+    t.equal(
       formatRemediationHint(
         Object.assign(new Error('SERVICE_DISABLED'), {
           code: grpc.status.PERMISSION_DENIED,
         }),
         'p1',
         ''
-      ).includes('monitoring.googleapis.com')
+      ),
+      'To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) on project p1. To turn built-in metrics off, pass enableBuiltInMetrics: false to new Connector().'
+    );
+    t.equal(
+      formatRemediationHint(
+        Object.assign(new Error('API disabled'), {
+          code: grpc.status.PERMISSION_DENIED,
+          statusDetails: [
+            {
+              reason: 'SERVICE_DISABLED',
+              metadata: {consumer: 'projects/billed-proj'},
+            },
+          ],
+        }),
+        'p1',
+        ''
+      ),
+      'To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) on project billed-proj. To turn built-in metrics off, pass enableBuiltInMetrics: false to new Connector().'
     );
     t.ok(
       formatRemediationHint(
@@ -421,5 +482,358 @@ t.test(
       Date.now() + 10_000
     );
     t.equal(exporter2.getBackoffMsForTests(), 0);
+  }
+);
+
+t.test(
+  'TelemetryManager isolates caller GoogleAuth and JWT AuthClient from MetricServiceClient mutation',
+  async t => {
+    const prevFactory = telemetryConfig.monitoringClientFactory;
+    const prevMeta = telemetryConfig.metadataFetcher;
+    telemetryConfig.monitoringClientFactory = undefined;
+    telemetryConfig.metadataFetcher = async () => undefined;
+    t.teardown(() => {
+      telemetryConfig.monitoringClientFactory = prevFactory;
+      telemetryConfig.metadataFetcher = prevMeta;
+    });
+
+    const callerJwt = new JWT({
+      email: 'test@example.iam.gserviceaccount.com',
+      key: 'not-used-in-init',
+    });
+    const callerAuth = new GoogleAuth({authClient: callerJwt});
+
+    const mgr1 = new TelemetryManager({
+      metricsAuth: callerAuth,
+      usedDefaultCredentials: false,
+    });
+    await mgr1.ensureInitialized();
+    await mgr1.shutdown();
+
+    t.equal(
+      callerAuth.defaultServicePath,
+      undefined,
+      'GoogleAuth defaultServicePath untouched'
+    );
+    t.equal(
+      callerAuth.useJWTAccessWithScope,
+      undefined,
+      'GoogleAuth useJWTAccessWithScope untouched'
+    );
+    t.equal(
+      callerAuth.defaultScopes,
+      undefined,
+      'GoogleAuth defaultScopes untouched'
+    );
+    t.equal(
+      callerJwt.defaultServicePath,
+      undefined,
+      'JWT defaultServicePath untouched'
+    );
+    t.equal(
+      callerJwt.useJWTAccessWithScope,
+      undefined,
+      'JWT useJWTAccessWithScope untouched'
+    );
+    t.equal(callerJwt.defaultScopes, undefined, 'JWT defaultScopes untouched');
+
+    const directJwt = new JWT({
+      email: 'direct@example.iam.gserviceaccount.com',
+      key: 'not-used-in-init',
+    });
+    const fetcher = new SQLAdminFetcher({loginAuth: directJwt});
+    const mgr2 = new TelemetryManager({
+      metricsAuth: fetcher.metricsAuth,
+      usedDefaultCredentials: fetcher.usedDefaultCredentials,
+    });
+    await mgr2.ensureInitialized();
+    await mgr2.shutdown();
+
+    t.equal(
+      directJwt.defaultServicePath,
+      undefined,
+      'direct JWT AuthClient defaultServicePath untouched'
+    );
+    t.equal(
+      directJwt.useJWTAccessWithScope,
+      undefined,
+      'direct JWT AuthClient useJWTAccessWithScope untouched'
+    );
+    t.equal(
+      directJwt.defaultScopes,
+      undefined,
+      'direct JWT AuthClient defaultScopes untouched'
+    );
+  }
+);
+
+t.test(
+  'TelemetryManager sets libName, libVersion, userAgent and skips email metadata off-GCP',
+  async t => {
+    const prevFactory = telemetryConfig.monitoringClientFactory;
+    const prevMeta = telemetryConfig.metadataFetcher;
+    const prevCreds = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+
+    let capturedOpts: Record<string, unknown> | undefined;
+    const fetchedUrls: string[] = [];
+    const client = new FakeMonitoringClient();
+    telemetryConfig.monitoringClientFactory = opts => {
+      capturedOpts = opts;
+      return client;
+    };
+    telemetryConfig.metadataFetcher = async url => {
+      fetchedUrls.push(url);
+      return undefined;
+    };
+    t.teardown(() => {
+      telemetryConfig.monitoringClientFactory = prevFactory;
+      telemetryConfig.metadataFetcher = prevMeta;
+      if (prevCreds === undefined) {
+        delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+      } else {
+        process.env.GOOGLE_APPLICATION_CREDENTIALS = prevCreds;
+      }
+    });
+
+    const mgr = new TelemetryManager({
+      metricsAuth: new GoogleAuth(),
+      usedDefaultCredentials: true,
+      userAgent: 'custom-app/1.0',
+    });
+    await mgr.ensureInitialized();
+    await mgr.shutdown();
+
+    t.equal(capturedOpts?.libName, 'cloud-sql-nodejs-connector');
+    t.equal(capturedOpts?.libVersion, CONNECTOR_VERSION);
+    t.equal(capturedOpts?.['grpc.primary_user_agent'], 'custom-app/1.0');
+    t.equal(
+      fetchedUrls.length,
+      1,
+      'only zone metadata queried when off-GCP (email metadata skipped)'
+    );
+    t.ok(fetchedUrls[0].endsWith('/instance/zone'));
+  }
+);
+
+t.test(
+  'immutable recorder on database_engine_type upgrade keeps open_connections balanced',
+  async t => {
+    const prevFactory = telemetryConfig.monitoringClientFactory;
+    const prevMeta = telemetryConfig.metadataFetcher;
+    const client = new FakeMonitoringClient();
+    telemetryConfig.monitoringClientFactory = () => client;
+    telemetryConfig.metadataFetcher = async () => undefined;
+    t.teardown(() => {
+      telemetryConfig.monitoringClientFactory = prevFactory;
+      telemetryConfig.metadataFetcher = prevMeta;
+    });
+
+    const mgr = new TelemetryManager({
+      metricsAuth: new GoogleAuth(),
+      usedDefaultCredentials: false,
+    });
+    await mgr.ensureInitialized();
+
+    const attrs = {
+      authType: AuthTypes.PASSWORD,
+      ipType: IpAddressTypes.SQL_DATA,
+      dialStatus: CONNECT_SUCCESS,
+      connectionPart: '',
+      attemptStatus: CONNECT_SUCCESS,
+    };
+
+    // Connection 1 opens while engine is still unknown.
+    const recUnknown = mgr.getRecorder('proj', 'us-central1', 'inst');
+    recUnknown.recordOpenConnection(attrs);
+
+    // Engine is discovered as postgresql; cached recorder is replaced.
+    const recPg = mgr.getRecorder('proj', 'us-central1', 'inst', 'postgresql');
+    t.not(recPg, recUnknown, 'engine upgrade creates a new immutable recorder');
+    recPg.recordOpenConnection(attrs);
+    recPg.recordClosedConnection(attrs);
+
+    // Connection 1 closes on its original recorder reference.
+    recUnknown.recordClosedConnection(attrs);
+
+    await mgr.shutdown();
+
+    const openGaugeByEngine = new Map<string, number>();
+    for (const req of client.requests) {
+      for (const ts of req.timeSeries || []) {
+        if (
+          ts.metric?.type ===
+          'cloudsql.googleapis.com/client/connector/open_connections'
+        ) {
+          const engine = ts.resource?.labels?.database_engine_type ?? '';
+          openGaugeByEngine.set(
+            engine,
+            Number(ts.points?.[0].value?.int64Value ?? -999)
+          );
+        }
+      }
+    }
+
+    t.equal(openGaugeByEngine.get('unknown'), 0, 'unknown engine gauge is 0');
+    t.equal(
+      openGaugeByEngine.get('postgresql'),
+      0,
+      'postgresql engine gauge is 0'
+    );
+  }
+);
+
+t.test(
+  'onShutdown waits for in-flight periodic export then flushes final metrics',
+  async t => {
+    let releaseFirstExport!: () => void;
+    let firstExportStarted!: () => void;
+    const firstStartedPromise = new Promise<void>(resolve => {
+      firstExportStarted = resolve;
+    });
+    const firstReleasePromise = new Promise<void>(resolve => {
+      releaseFirstExport = resolve;
+    });
+
+    let callCount = 0;
+    const requests: protos.google.monitoring.v3.ICreateTimeSeriesRequest[] = [];
+    const client: MonitoringClientLike = {
+      async createServiceTimeSeries(req) {
+        callCount += 1;
+        requests.push(req);
+        if (callCount === 1) {
+          firstExportStarted();
+          await firstReleasePromise;
+        }
+      },
+      async close() {},
+    };
+
+    const provider = new TelemetryProvider({
+      projectId: 'my-project',
+      clientUid: 'uid-shutdown',
+      applicationName: 'app',
+      clientRegion: 'us-central1',
+      computePlatform: ComputePlatform.GCE,
+      connectorVersion: '1.13.2',
+      monitoringClient: client,
+      exportIntervalMs: 25,
+    });
+
+    const rec = provider.createRecorder(
+      'my-project',
+      'us-east1',
+      'inst',
+      'postgresql'
+    );
+    const attrs = {
+      authType: AuthTypes.PASSWORD,
+      ipType: IpAddressTypes.PUBLIC,
+      dialStatus: CONNECT_SUCCESS,
+      connectionPart: '',
+      attemptStatus: CONNECT_SUCCESS,
+    };
+    rec.recordOpenConnection(attrs);
+
+    // Wait for the unref'd periodic export timer to fire and block in-flight.
+    const keepAlive = setTimeout(() => {}, 5_000);
+    try {
+      await firstStartedPromise;
+    } finally {
+      clearTimeout(keepAlive);
+    }
+
+    // Record close while periodic export is in flight, then initiate shutdown.
+    rec.recordClosedConnection(attrs);
+    rec.recordClosedConnectionCount(attrs);
+    const shutdownPromise = provider.shutdown();
+    releaseFirstExport();
+    await shutdownPromise;
+
+    t.ok(
+      callCount >= 2,
+      'runs a final export after awaiting the in-flight periodic export'
+    );
+    const lastReq = requests[requests.length - 1];
+    const openGauge = (lastReq.timeSeries || []).find(
+      ts =>
+        ts.metric?.type ===
+        'cloudsql.googleapis.com/client/connector/open_connections'
+    );
+    const closedCount = (lastReq.timeSeries || []).find(
+      ts =>
+        ts.metric?.type ===
+        'cloudsql.googleapis.com/client/connector/closed_connection_count'
+    );
+    t.equal(openGauge?.points?.[0].value?.int64Value, 0);
+    t.equal(closedCount?.points?.[0].value?.int64Value, 1);
+  }
+);
+
+t.test(
+  'TelemetryManager handles initialize/shutdown race without leaking client',
+  async t => {
+    const prevFactory = telemetryConfig.monitoringClientFactory;
+    const prevMeta = telemetryConfig.metadataFetcher;
+    let releaseInit!: () => void;
+    let initStarted!: () => void;
+    const initStartedPromise = new Promise<void>(resolve => {
+      initStarted = resolve;
+    });
+    const initGate = new Promise<void>(resolve => {
+      releaseInit = resolve;
+    });
+
+    let closeCalls = 0;
+    telemetryConfig.monitoringClientFactory = () => ({
+      async initialize() {
+        initStarted();
+        await initGate;
+      },
+      async createServiceTimeSeries() {},
+      async close() {
+        closeCalls += 1;
+      },
+    });
+    telemetryConfig.metadataFetcher = async () => undefined;
+    t.teardown(() => {
+      telemetryConfig.monitoringClientFactory = prevFactory;
+      telemetryConfig.metadataFetcher = prevMeta;
+    });
+
+    const mgr = new TelemetryManager({
+      metricsAuth: new GoogleAuth(),
+      usedDefaultCredentials: false,
+    });
+    const ensurePromise = mgr.ensureInitialized();
+    await initStartedPromise;
+
+    // Concurrent shutdown calls while initialize() is in flight share one promise.
+    const s1 = mgr.shutdown();
+    const s2 = mgr.shutdown();
+    t.equal(s1, s2, 'concurrent shutdown calls return the same promise');
+    releaseInit();
+    await Promise.all([ensurePromise, s1, s2]);
+
+    t.equal(closeCalls, 1, 'monitoring client closed once on race');
+
+    // Error during client.initialize() also closes the constructed client.
+    let errCloseCalls = 0;
+    telemetryConfig.monitoringClientFactory = () => ({
+      async initialize() {
+        throw new Error('init boom');
+      },
+      async createServiceTimeSeries() {},
+      async close() {
+        errCloseCalls += 1;
+      },
+    });
+    const mgrErr = new TelemetryManager({
+      metricsAuth: new GoogleAuth(),
+      usedDefaultCredentials: false,
+    });
+    await mgrErr.ensureInitialized();
+    t.equal(errCloseCalls, 1, 'constructed client closed on init failure');
+    await mgrErr.shutdown();
   }
 );

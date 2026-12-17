@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import {randomUUID} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {readFile} from 'node:fs/promises';
 import {debuglog} from 'node:util';
 import * as grpc from '@grpc/grpc-js';
 import {MetricServiceClient, protos} from '@google-cloud/monitoring';
@@ -285,6 +285,7 @@ const METADATA_ZONE_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/zone';
 const METADATA_EMAIL_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email';
+const MAX_METADATA_BODY_BYTES = 4096;
 
 async function queryMetadata(url: string): Promise<string | undefined> {
   if (telemetryConfig.metadataFetcher) {
@@ -296,11 +297,37 @@ async function queryMetadata(url: string): Promise<string | undefined> {
   try {
     const resp = await fetch(url, {
       headers: {'Metadata-Flavor': 'Google'},
+      redirect: 'error',
       signal: AbortSignal.timeout(telemetryConfig.metadataTimeoutMs),
     });
-    if (resp.ok && resp.headers.get('metadata-flavor') === 'Google') {
-      return (await resp.text()).trim();
+    if (!resp.ok || resp.headers.get('metadata-flavor') !== 'Google') {
+      return undefined;
     }
+    const reader = resp.body?.getReader();
+    if (!reader) {
+      const text = await resp.text();
+      if (Buffer.byteLength(text, 'utf8') > MAX_METADATA_BODY_BYTES) {
+        return undefined;
+      }
+      return text.trim();
+    }
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_METADATA_BODY_BYTES) {
+          await reader.cancel();
+          return undefined;
+        }
+        chunks.push(value);
+      }
+    }
+    return Buffer.concat(chunks).toString('utf8').trim();
   } catch {
     // Off-GCP or metadata unreachable.
   }
@@ -342,7 +369,8 @@ export function detectComputePlatformFromEnv(onGce: boolean): string {
 }
 
 async function detectPrincipal(
-  usedDefaultCredentials: boolean
+  usedDefaultCredentials: boolean,
+  onGce: boolean
 ): Promise<string> {
   if (!usedDefaultCredentials) {
     return '';
@@ -350,12 +378,16 @@ async function detectPrincipal(
   try {
     const credsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
     if (credsPath) {
-      const parsed = JSON.parse(readFileSync(credsPath, 'utf8')) as {
+      const content = await readFile(credsPath, 'utf8');
+      const parsed = JSON.parse(content) as {
         client_email?: unknown;
       };
       if (typeof parsed.client_email === 'string' && parsed.client_email) {
         return parsed.client_email;
       }
+      return '';
+    }
+    if (!onGce) {
       return '';
     }
     const email = await queryMetadata(METADATA_EMAIL_URL);
@@ -379,6 +411,9 @@ export interface MetricAttributes {
 interface ErrorLike {
   code?: unknown;
   status?: unknown;
+  reason?: unknown;
+  errorInfoMetadata?: Record<string, unknown>;
+  statusDetails?: unknown[];
   response?: {status?: unknown; data?: unknown};
   errors?: unknown[];
   cause?: unknown;
@@ -446,13 +481,13 @@ const USER_ERROR_CODES = new Set([
   'EINVALIDOPTION',
   'ENOIAM',
   'ENOCONNECTIONNAME',
+  'EBADCONNECTIONNAME',
   'EBADINSTANCECONNECTIONNAME',
   'ENOSQLADMINIPADDRESS',
   'ENOPUBLICSQLADMINIPADDRESS',
   'ENOPRIVATESQLADMINIPADDRESS',
   'ENOPSCSQLADMINIPADDRESS',
   'ERRCLOSED',
-  'ENOINSTANCEINFO',
   'EBADINSTANCEINFO',
   'ESQLDATANOTSTARTED',
 ]);
@@ -465,7 +500,44 @@ const DNS_ERROR_CODES = new Set([
   'EREFUSED',
   'EBADDOMAINNAME',
   'EDNSLOOP',
+  'EDOMAINNAMELOOKUPFAILED',
+  'ECNAMELOOPLIMITEXCEEDED',
+  'ENOPPSCVALIDTXT',
 ]);
+
+const REFRESH_ERROR_CODES = new Set([
+  'ENOSQLADMIN',
+  'ENOSQLADMINREGION',
+  'EBADSQLADMINREGION',
+  'ENOSQLADMINEPH',
+  'ENOACCESSTOKEN',
+  'ENOSQLADMINRESOLVE',
+  'EPARSESQLADMINEPH',
+  'ENOINSTANCEINFO',
+]);
+
+const RATE_LIMIT_REASONS = new Set([
+  'rateLimitExceeded',
+  'userRateLimitExceeded',
+  'quotaExceeded',
+]);
+
+function extractErrorReasons(err: ErrorLike): string[] {
+  const reasons: string[] = [];
+  if (typeof err.reason === 'string') {
+    reasons.push(err.reason);
+  }
+  const data = err.response?.data as
+    {error?: {errors?: Array<{reason?: unknown}>}} | undefined;
+  if (Array.isArray(data?.error?.errors)) {
+    for (const item of data.error.errors) {
+      if (typeof item?.reason === 'string') {
+        reasons.push(item.reason);
+      }
+    }
+  }
+  return reasons;
+}
 
 export function classifyDialError(
   err: unknown,
@@ -515,9 +587,11 @@ export function classifyDialError(
   // 3. HTTP status errors (SQL Admin API / OAuth).
   const httpStatus = extractHttpStatus(err);
   const fullText = chain.map(e => String(e.message ?? '')).join(' ');
+  const reasons = chain.flatMap(extractErrorReasons);
   if (httpStatus !== undefined) {
     if (
       httpStatus === 429 ||
+      reasons.some(r => RATE_LIMIT_REASONS.has(r)) ||
       fullText.includes('rateLimitExceeded') ||
       fullText.includes('userRateLimitExceeded') ||
       fullText.includes('quotaExceeded')
@@ -548,10 +622,7 @@ export function classifyDialError(
     return [PART_CLIENT_TO_PROXY, STATUS_REFRESH_FAILED_ERROR];
   }
   for (const e of chain) {
-    if (
-      typeof e.code === 'string' &&
-      (e.code === 'ESQLADMIN' || e.code === 'ESQLADMINCERTS')
-    ) {
+    if (typeof e.code === 'string' && REFRESH_ERROR_CODES.has(e.code)) {
       return [PART_CLIENT_TO_PROXY, STATUS_REFRESH_FAILED_ERROR];
     }
   }
@@ -583,10 +654,68 @@ function isPermanentExportError(err: unknown): boolean {
   );
 }
 
+interface GrpcErrorInfo {
+  reason?: string;
+  metadata?: Record<string, unknown>;
+}
+
+function extractGrpcErrorInfo(err: unknown): GrpcErrorInfo | undefined {
+  for (const e of collectErrorChain(err)) {
+    if (Array.isArray(e.statusDetails)) {
+      for (const detail of e.statusDetails) {
+        if (!detail || typeof detail !== 'object') {
+          continue;
+        }
+        const d = detail as {
+          reason?: unknown;
+          metadata?: Record<string, unknown>;
+        };
+        if (typeof d.reason === 'string' || d.metadata) {
+          return {
+            reason: typeof d.reason === 'string' ? d.reason : undefined,
+            metadata:
+              d.metadata && typeof d.metadata === 'object'
+                ? d.metadata
+                : undefined,
+          };
+        }
+      }
+    }
+    if (typeof e.reason === 'string' || e.errorInfoMetadata) {
+      return {
+        reason: typeof e.reason === 'string' ? e.reason : undefined,
+        metadata:
+          e.errorInfoMetadata && typeof e.errorInfoMetadata === 'object'
+            ? e.errorInfoMetadata
+            : undefined,
+      };
+    }
+  }
+  return undefined;
+}
+
+function extractBilledProject(err: unknown, fallbackProjectId: string): string {
+  const meta = extractGrpcErrorInfo(err)?.metadata;
+  if (meta) {
+    const consumer = meta['consumer'];
+    if (typeof consumer === 'string' && consumer.trim()) {
+      return consumer.trim().replace(/^projects\//, '');
+    }
+    const containerInfo = meta['containerInfo'];
+    if (typeof containerInfo === 'string' && containerInfo.trim()) {
+      return containerInfo.trim().replace(/^projects\//, '');
+    }
+  }
+  return fallbackProjectId;
+}
+
 function isInsufficientScopeError(err: unknown): boolean {
   const code = extractGrpcCode(err);
   if (code !== grpc.status.PERMISSION_DENIED) {
     return false;
+  }
+  if (extractGrpcErrorInfo(err)?.reason === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT') {
+    return true;
   }
   const msg = errorMessageText(err);
   return (
@@ -596,6 +725,9 @@ function isInsufficientScopeError(err: unknown): boolean {
 }
 
 function isServiceDisabledError(err: unknown): boolean {
+  if (extractGrpcErrorInfo(err)?.reason === 'SERVICE_DISABLED') {
+    return true;
+  }
   const msg = errorMessageText(err);
   return (
     msg.includes('SERVICE_DISABLED') ||
@@ -619,7 +751,8 @@ export function formatRemediationHint(
   if (isInsufficientScopeError(err)) {
     hint = `To fix, include the ${MONITORING_WRITE_SCOPE} (or cloud-platform) scope in the auth client passed to the connector, for ${who}.`;
   } else if (isServiceDisabledError(err)) {
-    hint = `To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) on project ${projectId}.`;
+    const billedProject = extractBilledProject(err, projectId);
+    hint = `To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) on project ${billedProject}.`;
   } else if (isUniverseDomainError(err)) {
     hint =
       'To fix, make sure the credentials passed to the connector belong to the same universe domain as the Connector (see universeDomain).';
@@ -660,16 +793,16 @@ function cumulativeInterval(
 ): protos.google.monitoring.v3.ITimeInterval {
   const startMs = startTime[0] * 1000 + Math.floor(startTime[1] / 1_000_000);
   const endMs = endTime[0] * 1000 + Math.floor(endTime[1] / 1_000_000);
-  if (startMs >= endMs) {
-    let adjSec = endTime[0];
-    let adjNanos = endTime[1] - 1_000_000;
-    if (adjNanos < 0) {
-      adjSec -= 1;
-      adjNanos += 1_000_000_000;
+  if (endMs <= startMs) {
+    let adjSec = startTime[0];
+    let adjNanos = startTime[1] + 1_000_000;
+    if (adjNanos >= 1_000_000_000) {
+      adjSec += 1;
+      adjNanos -= 1_000_000_000;
     }
     return {
-      startTime: {seconds: adjSec, nanos: adjNanos},
-      endTime: hrTimeToTimestamp(endTime),
+      startTime: hrTimeToTimestamp(startTime),
+      endTime: {seconds: adjSec, nanos: adjNanos},
     };
   }
   return {
@@ -919,6 +1052,29 @@ function splitLabels(attributes: Record<string, unknown>): {
   return {metricLabels, resourceLabels};
 }
 
+async function awaitWithTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number
+): Promise<void> {
+  if (timeoutMs <= 0) {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 class UnrefPeriodicMetricReader extends MetricReader {
   private readonly exporter: ServiceTimeSeriesExporter;
   private timer?: ReturnType<typeof setInterval>;
@@ -929,32 +1085,48 @@ class UnrefPeriodicMetricReader extends MetricReader {
     super();
     this.exporter = exporter;
     this.timer = setInterval(() => {
-      void this.exportOnce(telemetryConfig.exportTimeoutMs);
+      if (!this.inFlight && !this.shutDown) {
+        void this.runExport(telemetryConfig.exportTimeoutMs);
+      }
     }, intervalMs);
     this.timer.unref();
   }
 
-  private async exportOnce(timeoutMs: number): Promise<void> {
-    if (this.inFlight) {
-      return this.inFlight;
-    }
-    this.inFlight = (async () => {
-      try {
-        const {resourceMetrics} = await this.collect();
-        await this.exporter.exportAsync(resourceMetrics, timeoutMs);
-      } catch (err) {
-        telemetryConfig.debugFn(
-          `Built-in metrics collection failed: ${singleLine(err)}`
-        );
-      } finally {
+  private runExport(timeoutMs: number): Promise<void> {
+    const p = this.performExport(timeoutMs).finally(() => {
+      if (this.inFlight === p) {
         this.inFlight = undefined;
       }
-    })();
-    return this.inFlight;
+    });
+    this.inFlight = p;
+    return p;
+  }
+
+  private async performExport(timeoutMs: number): Promise<void> {
+    try {
+      const {resourceMetrics} = await this.collect();
+      await this.exporter.exportAsync(resourceMetrics, timeoutMs);
+    } catch (err) {
+      telemetryConfig.debugFn(
+        `Built-in metrics collection failed: ${singleLine(err)}`
+      );
+    }
+  }
+
+  private async drainAndExport(timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    if (this.inFlight) {
+      await awaitWithTimeout(this.inFlight, deadline - Date.now());
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return;
+    }
+    await this.runExport(remaining);
   }
 
   protected async onForceFlush(): Promise<void> {
-    await this.exportOnce(telemetryConfig.shutdownTimeoutMs);
+    await this.drainAndExport(telemetryConfig.exportTimeoutMs);
   }
 
   protected async onShutdown(): Promise<void> {
@@ -966,12 +1138,11 @@ class UnrefPeriodicMetricReader extends MetricReader {
       clearInterval(this.timer);
       this.timer = undefined;
     }
-    await this.exportOnce(telemetryConfig.shutdownTimeoutMs);
+    await this.drainAndExport(telemetryConfig.shutdownTimeoutMs);
   }
 }
 
 export interface MetricRecorder {
-  setDatabaseEngine(engine: string): void;
   recordOpenConnection(attrs: MetricAttributes): void;
   recordClosedConnection(attrs: MetricAttributes): void;
   recordClosedConnectionCount(attrs: MetricAttributes): void;
@@ -981,7 +1152,6 @@ export interface MetricRecorder {
 }
 
 export class NullMetricRecorder implements MetricRecorder {
-  setDatabaseEngine(): void {}
   recordOpenConnection(): void {}
   recordClosedConnection(): void {}
   recordClosedConnectionCount(): void {}
@@ -1000,7 +1170,7 @@ interface Instruments {
 
 class InstanceMetricRecorder implements MetricRecorder {
   private readonly instruments: Instruments;
-  private readonly resourceLabels: Record<string, string>;
+  private readonly resourceLabels: Readonly<Record<string, string>>;
   private errorLogged = false;
 
   constructor(
@@ -1016,7 +1186,7 @@ class InstanceMetricRecorder implements MetricRecorder {
     databaseEngineType: string
   ) {
     this.instruments = instruments;
-    this.resourceLabels = {
+    this.resourceLabels = Object.freeze({
       [RESOURCE_CONTAINER]: projectId,
       [RESOURCE_ID]: `${projectId}:${instanceId}`,
       [CLIENT_UID]: clientUid,
@@ -1027,13 +1197,7 @@ class InstanceMetricRecorder implements MetricRecorder {
       [CONNECTOR_TYPE]: 'nodejs',
       [CONNECTOR_VERSION_KEY]: connectorVersion,
       [DATABASE_ENGINE_TYPE]: databaseEngineType || UNKNOWN_VALUE,
-    };
-  }
-
-  setDatabaseEngine(engine: string): void {
-    if (engine && engine !== UNKNOWN_VALUE) {
-      this.resourceLabels[DATABASE_ENGINE_TYPE] = engine;
-    }
+    });
   }
 
   private safeRecord(op: string, fn: () => void): void {
@@ -1250,6 +1414,37 @@ export interface TelemetryManagerOptions {
   usedDefaultCredentials: boolean;
 }
 
+// Wraps a caller-supplied GoogleAuth so MetricServiceClient's constructor
+// writes defaultServicePath, defaultScopes, and useJWTAccessWithScope onto
+// this adapter rather than mutating the caller's GoogleAuth or AuthClient.
+function createIsolatedMetricsAuth(
+  auth: GoogleAuth<AuthClient>
+): Record<string, unknown> {
+  return {
+    defaultServicePath: undefined as string | undefined,
+    defaultScopes: undefined as string | string[] | undefined,
+    useJWTAccessWithScope: undefined as boolean | undefined,
+    getUniverseDomain: () => auth.getUniverseDomain(),
+    getProjectId: () => auth.getProjectId(),
+    getClient: async () => {
+      const client = await auth.getClient();
+      const proto = Object.getPrototypeOf(client) as object | null;
+      const wrapper = Object.create(proto) as {
+        getRequestHeaders: (url?: string) => Promise<Headers>;
+      };
+      wrapper.getRequestHeaders = (url?: string) =>
+        client.getRequestHeaders(url);
+      return wrapper;
+    },
+  };
+}
+
+interface CachedRecorder {
+  recorder: MetricRecorder;
+  engine: string;
+  testOverride?: boolean;
+}
+
 export class TelemetryManager {
   public readonly enabled: boolean;
   public readonly applicationName: string;
@@ -1259,9 +1454,10 @@ export class TelemetryManager {
   private readonly metricsAuth: GoogleAuth<AuthClient>;
   private readonly usedDefaultCredentials: boolean;
   private readonly providers = new Map<string, TelemetryProvider>();
-  private readonly recorders = new Map<string, MetricRecorder>();
+  private readonly recorders = new Map<string, CachedRecorder>();
   private monitoringClient?: MonitoringClientLike;
   private initPromise?: Promise<void>;
+  private shutdownPromise?: Promise<void>;
   private initialized = false;
   private closed = false;
   private clientUid = '';
@@ -1314,17 +1510,37 @@ export class TelemetryManager {
     await this.initPromise;
   }
 
-  private async initialize(): Promise<void> {
+  private async closeMonitoringClient(
+    client: MonitoringClientLike
+  ): Promise<void> {
     try {
+      await client.close();
+    } catch (err) {
+      telemetryConfig.debugFn(
+        `Monitoring client failed to close cleanly: ${singleLine(err)}`
+      );
+    }
+  }
+
+  private async initialize(): Promise<void> {
+    let client: MonitoringClientLike | undefined;
+    try {
+      if (this.closed) {
+        return;
+      }
       this.clientUid = randomUUID();
       const clientOpts: Record<string, unknown> = {
-        auth: this.metricsAuth,
+        auth: this.usedDefaultCredentials
+          ? this.metricsAuth
+          : createIsolatedMetricsAuth(this.metricsAuth),
         universeDomain: this.effectiveUniverseDomain,
+        libName: 'cloud-sql-nodejs-connector',
+        libVersion: CONNECTOR_VERSION,
       };
       if (this.userAgent) {
-        clientOpts.libName = this.userAgent;
+        clientOpts['grpc.primary_user_agent'] = this.userAgent;
       }
-      const client = telemetryConfig.monitoringClientFactory
+      client = telemetryConfig.monitoringClientFactory
         ? telemetryConfig.monitoringClientFactory(clientOpts)
         : (new MetricServiceClient(
             clientOpts as ConstructorParameters<typeof MetricServiceClient>[0]
@@ -1332,19 +1548,38 @@ export class TelemetryManager {
       if (typeof client.initialize === 'function') {
         await client.initialize();
       }
-      this.monitoringClient = client;
+      if (this.closed) {
+        await this.closeMonitoringClient(client);
+        return;
+      }
 
       const zoneText = await queryMetadata(METADATA_ZONE_URL);
+      if (this.closed) {
+        await this.closeMonitoringClient(client);
+        return;
+      }
+      const onGce = zoneText !== undefined;
       this.clientRegion = parseClientRegionFromZone(zoneText);
       this.computePlatform =
-        this.configuredComputePlatform ??
-        detectComputePlatformFromEnv(zoneText !== undefined);
-      this.principal = await detectPrincipal(this.usedDefaultCredentials);
+        this.configuredComputePlatform ?? detectComputePlatformFromEnv(onGce);
+      this.principal = await detectPrincipal(
+        this.usedDefaultCredentials,
+        onGce
+      );
+      if (this.closed) {
+        await this.closeMonitoringClient(client);
+        return;
+      }
+
+      this.monitoringClient = client;
       this.initialized = true;
     } catch (err) {
       telemetryConfig.debugFn(
         `Built-in metrics exporter failed to initialize: ${singleLine(err)}`
       );
+      if (client) {
+        await this.closeMonitoringClient(client);
+      }
       this.monitoringClient = undefined;
       this.initialized = true;
     }
@@ -1360,12 +1595,19 @@ export class TelemetryManager {
       return new NullMetricRecorder();
     }
     const key = `${projectId}:${region}:${instanceId}`;
+    const normalizedEngine =
+      databaseEngineType && databaseEngineType !== UNKNOWN_VALUE
+        ? databaseEngineType
+        : UNKNOWN_VALUE;
     const existing = this.recorders.get(key);
     if (existing) {
-      if (databaseEngineType && databaseEngineType !== UNKNOWN_VALUE) {
-        existing.setDatabaseEngine(databaseEngineType);
+      if (
+        existing.testOverride ||
+        normalizedEngine === UNKNOWN_VALUE ||
+        existing.engine === normalizedEngine
+      ) {
+        return existing.recorder;
       }
-      return existing;
     }
     let provider = this.providers.get(projectId);
     if (!provider) {
@@ -1385,9 +1627,9 @@ export class TelemetryManager {
       projectId,
       region,
       instanceId,
-      databaseEngineType
+      normalizedEngine
     );
-    this.recorders.set(key, recorder);
+    this.recorders.set(key, {recorder, engine: normalizedEngine});
     return recorder;
   }
 
@@ -1399,45 +1641,43 @@ export class TelemetryManager {
         async close() {},
       };
     }
-    this.recorders.set(key, recorder);
+    this.recorders.set(key, {
+      recorder,
+      engine: UNKNOWN_VALUE,
+      testOverride: true,
+    });
   }
 
-  async shutdown(): Promise<void> {
-    if (this.closed) {
-      return;
+  shutdown(): Promise<void> {
+    if (this.shutdownPromise) {
+      return this.shutdownPromise;
     }
     this.closed = true;
+    this.shutdownPromise = this.doShutdown();
+    return this.shutdownPromise;
+  }
+
+  private async doShutdown(): Promise<void> {
+    const deadline = Date.now() + telemetryConfig.shutdownTimeoutMs;
     const providers = Array.from(this.providers.values());
     this.providers.clear();
     this.recorders.clear();
 
     if (providers.length > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          Promise.allSettled(providers.map(p => p.shutdown())),
-          new Promise<void>(resolve => {
-            timer = setTimeout(resolve, telemetryConfig.shutdownTimeoutMs);
-            timer.unref();
-          }),
-        ]);
-      } finally {
-        if (timer) {
-          clearTimeout(timer);
-        }
-      }
+      await awaitWithTimeout(
+        Promise.allSettled(providers.map(p => p.shutdown())),
+        deadline - Date.now()
+      );
+    }
+
+    if (this.initPromise) {
+      await awaitWithTimeout(this.initPromise, deadline - Date.now());
     }
 
     if (this.monitoringClient) {
       const client = this.monitoringClient;
       this.monitoringClient = undefined;
-      try {
-        await client.close();
-      } catch (err) {
-        telemetryConfig.debugFn(
-          `Monitoring client failed to close cleanly: ${singleLine(err)}`
-        );
-      }
+      await this.closeMonitoringClient(client);
     }
   }
 }

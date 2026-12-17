@@ -20,6 +20,14 @@ import {Connector, IpAddressTypes} from '../src/index';
 
 const {Pool} = pg;
 
+const EXPECTED_METRICS = [
+  'cloudsql.googleapis.com/client/connector/open_connection_count',
+  'cloudsql.googleapis.com/client/connector/connect_latencies',
+  'cloudsql.googleapis.com/client/connector/open_connections',
+  'cloudsql.googleapis.com/client/connector/closed_connection_count',
+  'cloudsql.googleapis.com/client/connector/connection_durations',
+];
+
 t.test(
   'exports built-in client metrics to Cloud Monitoring on closeAsync',
   {skip: !process.env.POSTGRES_CONNECTION_NAME},
@@ -32,47 +40,63 @@ t.test(
       enableBuiltInMetrics: true,
       applicationName: appName,
     });
-    const clientOpts = await connector.getOptions({
-      instanceConnectionName: icn,
-      ipType: IpAddressTypes.PUBLIC,
-    });
-    const pool = new Pool({
-      ...clientOpts,
-      user: process.env.POSTGRES_USER,
-      password: process.env.POSTGRES_PASS,
-      database: process.env.POSTGRES_DB,
-      max: 1,
-    });
-    await pool.query('SELECT 1');
-    await pool.end();
-    await connector.closeAsync();
+    let pool: pg.Pool | undefined;
+    try {
+      const clientOpts = await connector.getOptions({
+        instanceConnectionName: icn,
+        ipType: IpAddressTypes.PUBLIC,
+      });
+      pool = new Pool({
+        ...clientOpts,
+        user: process.env.POSTGRES_USER,
+        password: process.env.POSTGRES_PASS,
+        database: process.env.POSTGRES_DB,
+        max: 1,
+      });
+      await pool.query('SELECT 1');
+    } finally {
+      try {
+        await pool?.end();
+      } finally {
+        await connector.closeAsync();
+      }
+    }
 
     const client = new MetricServiceClient();
     const nowSec = Math.floor(Date.now() / 1000);
-    const filter =
-      'metric.type = "cloudsql.googleapis.com/client/connector/open_connection_count" ' +
-      'AND resource.type = "cloudsql.googleapis.com/InstanceClient" ' +
-      `AND resource.labels.resource_id = "${project}:${instance}" ` +
-      `AND resource.labels.application_name = "${appName}"`;
-
-    let found = false;
-    const deadline = Date.now() + 90_000;
-    while (Date.now() < deadline) {
-      const [series] = await client.listTimeSeries({
-        name: `projects/${project}`,
-        filter,
-        interval: {
-          startTime: {seconds: nowSec - 300},
-          endTime: {seconds: nowSec + 60},
-        },
-      });
-      if (series.length > 0) {
-        found = true;
-        break;
+    const remaining = new Set(EXPECTED_METRICS);
+    try {
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline && remaining.size > 0) {
+        for (const metricType of [...remaining]) {
+          const filter =
+            `metric.type = "${metricType}" ` +
+            'AND resource.type = "cloudsql.googleapis.com/InstanceClient" ' +
+            `AND resource.labels.resource_id = "${project}:${instance}" ` +
+            `AND resource.labels.application_name = "${appName}"`;
+          const [series] = await client.listTimeSeries({
+            name: `projects/${project}`,
+            filter,
+            interval: {
+              startTime: {seconds: nowSec - 300},
+              endTime: {seconds: nowSec + 60},
+            },
+          });
+          if (series.length > 0) {
+            remaining.delete(metricType);
+          }
+        }
+        if (remaining.size > 0) {
+          await new Promise(resolve => setTimeout(resolve, 5000));
+        }
       }
-      await new Promise(resolve => setTimeout(resolve, 5000));
+    } finally {
+      await client.close();
     }
-    await client.close();
-    t.ok(found, `expected Cloud Monitoring series for ${appName}`);
+    t.same(
+      [...remaining],
+      [],
+      `expected all 5 Cloud Monitoring metrics for ${appName}`
+    );
   }
 );
