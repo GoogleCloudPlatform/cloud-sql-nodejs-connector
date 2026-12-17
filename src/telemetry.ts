@@ -16,7 +16,7 @@ import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {debuglog} from 'node:util';
 import * as grpc from '@grpc/grpc-js';
-import {MetricServiceClient, protos} from '@google-cloud/monitoring';
+import type {MetricServiceClient, protos} from '@google-cloud/monitoring';
 import {Counter, Histogram, UpDownCounter, ValueType} from '@opentelemetry/api';
 import {resourceFromAttributes} from '@opentelemetry/resources';
 import {
@@ -58,6 +58,9 @@ const EXPORTED_METRIC_TYPES = new Set([
   `${METRIC_PREFIX}/${CLOSED_CONNECTION_COUNT}`,
   `${METRIC_PREFIX}/${CONNECTION_DURATIONS}`,
 ]);
+
+const METRIC_KIND_GAUGE: protos.google.api.MetricDescriptor.MetricKind = 1;
+const METRIC_KIND_CUMULATIVE: protos.google.api.MetricDescriptor.MetricKind = 3;
 
 const RESOURCE_TYPE_KEY = 'gcp.resource_type';
 const RESOURCE_CONTAINER = 'resource_container';
@@ -965,8 +968,8 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
         if (metricData.dataPointType === DataPointType.SUM) {
           const isCumulative = metricData.isMonotonic;
           const metricKind = isCumulative
-            ? protos.google.api.MetricDescriptor.MetricKind.CUMULATIVE
-            : protos.google.api.MetricDescriptor.MetricKind.GAUGE;
+            ? METRIC_KIND_CUMULATIVE
+            : METRIC_KIND_GAUGE;
           for (const dp of metricData.dataPoints) {
             const {metricLabels, resourceLabels} = splitLabels(dp.attributes);
             const interval: protos.google.monitoring.v3.ITimeInterval =
@@ -986,8 +989,7 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
             });
           }
         } else if (metricData.dataPointType === DataPointType.HISTOGRAM) {
-          const metricKind =
-            protos.google.api.MetricDescriptor.MetricKind.CUMULATIVE;
+          const metricKind = METRIC_KIND_CUMULATIVE;
           for (const dp of metricData.dataPoints) {
             const {metricLabels, resourceLabels} = splitLabels(dp.attributes);
             const count = dp.value.count;
@@ -1541,11 +1543,18 @@ export class TelemetryManager {
       if (this.userAgent) {
         clientOpts['grpc.primary_user_agent'] = this.userAgent;
       }
-      client = telemetryConfig.monitoringClientFactory
-        ? telemetryConfig.monitoringClientFactory(clientOpts)
-        : (new MetricServiceClient(
-            clientOpts as ConstructorParameters<typeof MetricServiceClient>[0]
-          ) as unknown as MonitoringClientLike);
+      if (telemetryConfig.monitoringClientFactory) {
+        client = telemetryConfig.monitoringClientFactory(clientOpts);
+      } else {
+        const {MetricServiceClient: MonitoringClient} =
+          await import('@google-cloud/monitoring');
+        if (this.closed) {
+          return;
+        }
+        client = new MonitoringClient(
+          clientOpts as ConstructorParameters<typeof MetricServiceClient>[0]
+        ) as unknown as MonitoringClientLike;
+      }
       if (typeof client.initialize === 'function') {
         await client.initialize();
       }
