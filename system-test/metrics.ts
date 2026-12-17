@@ -17,6 +17,7 @@ import {MetricServiceClient} from '@google-cloud/monitoring';
 import pg from 'pg';
 import t from 'tap';
 import {Connector, IpAddressTypes} from '../src/index';
+import {telemetryConfig} from '../src/telemetry';
 
 const {Pool} = pg;
 
@@ -29,19 +30,29 @@ const EXPECTED_METRICS = [
 ];
 
 t.test(
-  'exports built-in client metrics to Cloud Monitoring on closeAsync',
+  'exports built-in client metrics to Cloud Monitoring',
   {skip: !process.env.POSTGRES_CONNECTION_NAME},
   async t => {
     const icn = process.env.POSTGRES_CONNECTION_NAME!;
     const [project, , instance] = icn.split(':');
+    const quotaProject = process.env.QUOTA_PROJECT || project;
     const appName = `nodejs-metrics-e2e-${randomUUID().slice(0, 8)}`;
 
-    const connector = new Connector({
-      enableBuiltInMetrics: true,
-      applicationName: appName,
-    });
+    const prevQuotaProject = process.env.GOOGLE_CLOUD_QUOTA_PROJECT;
+    const prevExportIntervalMs = telemetryConfig.exportIntervalMs;
+    process.env.GOOGLE_CLOUD_QUOTA_PROJECT = quotaProject;
+    telemetryConfig.exportIntervalMs = 5_000;
+
+    let connector: Connector | undefined;
     let pool: pg.Pool | undefined;
+    let client: MetricServiceClient | undefined;
+    const remaining = new Set(EXPECTED_METRICS);
+
     try {
+      connector = new Connector({
+        enableBuiltInMetrics: true,
+        applicationName: appName,
+      });
       const clientOpts = await connector.getOptions({
         instanceConnectionName: icn,
         ipType: IpAddressTypes.PUBLIC,
@@ -54,18 +65,13 @@ t.test(
         max: 1,
       });
       await pool.query('SELECT 1');
-    } finally {
-      try {
-        await pool?.end();
-      } finally {
-        await connector.closeAsync();
-      }
-    }
+      await pool.end();
+      pool = undefined;
 
-    const client = new MetricServiceClient();
-    const nowSec = Math.floor(Date.now() / 1000);
-    const remaining = new Set(EXPECTED_METRICS);
-    try {
+      // Keep the connector open while polling so the periodic exporter (with
+      // its full export timeout) completes even under cold WIF token exchange.
+      client = new MetricServiceClient();
+      const nowSec = Math.floor(Date.now() / 1000);
       const deadline = Date.now() + 90_000;
       while (Date.now() < deadline && remaining.size > 0) {
         for (const metricType of [...remaining]) {
@@ -91,7 +97,24 @@ t.test(
         }
       }
     } finally {
-      await client.close();
+      try {
+        await pool?.end();
+      } finally {
+        try {
+          await connector?.closeAsync();
+        } finally {
+          try {
+            await client?.close();
+          } finally {
+            telemetryConfig.exportIntervalMs = prevExportIntervalMs;
+            if (prevQuotaProject === undefined) {
+              delete process.env.GOOGLE_CLOUD_QUOTA_PROJECT;
+            } else {
+              process.env.GOOGLE_CLOUD_QUOTA_PROJECT = prevQuotaProject;
+            }
+          }
+        }
+      }
     }
     t.same(
       [...remaining],
