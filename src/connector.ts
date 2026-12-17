@@ -350,6 +350,7 @@ export class Connector {
   >();
   private readonly warnedCnFallbackKeys = new Set<string>();
   private readonly telemetry: TelemetryManager;
+  private closePromise?: Promise<void>;
 
   constructor(opts: ConnectorOptions = {}) {
     this.sqlAdminFetcher = new SQLAdminFetcher({
@@ -1171,6 +1172,9 @@ export class Connector {
   // Also clear up any local proxy servers and socket connections,
   // and kick off a bounded best-effort flush of built-in metrics.
   close(): void {
+    if (this.closePromise) {
+      return;
+    }
     const tunnels = this.closeSyncResources();
     for (const tunnel of tunnels) {
       void tunnel.close();
@@ -1180,7 +1184,15 @@ export class Connector {
   }
 
   // Close the connector and await the bounded final flush of built-in metrics.
-  async closeAsync(): Promise<void> {
+  closeAsync(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+    this.closePromise = this.doCloseAsync();
+    return this.closePromise;
+  }
+
+  private async doCloseAsync(): Promise<void> {
     const tunnels = this.closeSyncResources();
     if (tunnels.length > 0) {
       await Promise.allSettled(tunnels.map(t => t.close()));

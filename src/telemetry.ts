@@ -301,6 +301,7 @@ async function queryMetadata(url: string): Promise<string | undefined> {
       signal: AbortSignal.timeout(telemetryConfig.metadataTimeoutMs),
     });
     if (!resp.ok || resp.headers.get('metadata-flavor') !== 'Google') {
+      void resp.body?.cancel();
       return undefined;
     }
     const reader = resp.body?.getReader();
@@ -697,13 +698,13 @@ function extractGrpcErrorInfo(err: unknown): GrpcErrorInfo | undefined {
 function extractBilledProject(err: unknown, fallbackProjectId: string): string {
   const meta = extractGrpcErrorInfo(err)?.metadata;
   if (meta) {
-    const consumer = meta['consumer'];
-    if (typeof consumer === 'string' && consumer.trim()) {
-      return consumer.trim().replace(/^projects\//, '');
-    }
     const containerInfo = meta['containerInfo'];
     if (typeof containerInfo === 'string' && containerInfo.trim()) {
       return containerInfo.trim().replace(/^projects\//, '');
+    }
+    const consumer = meta['consumer'];
+    if (typeof consumer === 'string' && consumer.trim()) {
+      return consumer.trim().replace(/^projects\//, '');
     }
   }
   return fallbackProjectId;

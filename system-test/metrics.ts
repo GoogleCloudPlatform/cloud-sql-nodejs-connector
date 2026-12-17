@@ -39,9 +39,11 @@ t.test(
     const appName = `nodejs-metrics-e2e-${randomUUID().slice(0, 8)}`;
 
     const prevQuotaProject = process.env.GOOGLE_CLOUD_QUOTA_PROJECT;
-    const prevExportIntervalMs = telemetryConfig.exportIntervalMs;
+    const prevShutdownTimeoutMs = telemetryConfig.shutdownTimeoutMs;
+    const prevExportTimeoutMs = telemetryConfig.exportTimeoutMs;
     process.env.GOOGLE_CLOUD_QUOTA_PROJECT = quotaProject;
-    telemetryConfig.exportIntervalMs = 5_000;
+    telemetryConfig.shutdownTimeoutMs = 30_000;
+    telemetryConfig.exportTimeoutMs = 30_000;
 
     let connector: Connector | undefined;
     let pool: pg.Pool | undefined;
@@ -67,13 +69,16 @@ t.test(
       await pool.query('SELECT 1');
       await pool.end();
       pool = undefined;
+      // Flush all 5 metrics in one deterministic batch on closeAsync with a
+      // 30s timeout budget (plenty for cold WIF token exchange).
+      await connector.closeAsync();
+      connector = undefined;
 
-      // Keep the connector open while polling so the periodic exporter (with
-      // its full export timeout) completes even under cold WIF token exchange.
       client = new MetricServiceClient();
-      const nowSec = Math.floor(Date.now() / 1000);
+      const startTimeSec = Math.floor(Date.now() / 1000) - 300;
       const deadline = Date.now() + 90_000;
       while (Date.now() < deadline && remaining.size > 0) {
+        const endTimeSec = Math.floor(Date.now() / 1000) + 60;
         for (const metricType of [...remaining]) {
           const filter =
             `metric.type = "${metricType}" ` +
@@ -84,8 +89,8 @@ t.test(
             name: `projects/${project}`,
             filter,
             interval: {
-              startTime: {seconds: nowSec - 300},
-              endTime: {seconds: nowSec + 60},
+              startTime: {seconds: startTimeSec},
+              endTime: {seconds: endTimeSec},
             },
           });
           if (series.length > 0) {
@@ -106,7 +111,8 @@ t.test(
           try {
             await client?.close();
           } finally {
-            telemetryConfig.exportIntervalMs = prevExportIntervalMs;
+            telemetryConfig.shutdownTimeoutMs = prevShutdownTimeoutMs;
+            telemetryConfig.exportTimeoutMs = prevExportTimeoutMs;
             if (prevQuotaProject === undefined) {
               delete process.env.GOOGLE_CLOUD_QUOTA_PROJECT;
             } else {

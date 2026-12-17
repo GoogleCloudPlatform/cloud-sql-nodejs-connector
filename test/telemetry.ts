@@ -14,6 +14,14 @@
 
 import * as grpc from '@grpc/grpc-js';
 import {protos} from '@google-cloud/monitoring';
+import {ValueType} from '@opentelemetry/api';
+import {resourceFromAttributes} from '@opentelemetry/resources';
+import {
+  AggregationTemporality,
+  DataPointType,
+  InstrumentType,
+  ResourceMetrics,
+} from '@opentelemetry/sdk-metrics';
 import {GoogleAuth, JWT} from 'google-auth-library';
 import t from 'tap';
 import {AuthTypes} from '../src/auth-types';
@@ -456,6 +464,26 @@ t.test(
       ),
       'To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) on project billed-proj. To turn built-in metrics off, pass enableBuiltInMetrics: false to new Connector().'
     );
+    t.equal(
+      formatRemediationHint(
+        Object.assign(new Error('API disabled'), {
+          code: grpc.status.PERMISSION_DENIED,
+          statusDetails: [
+            {
+              reason: 'SERVICE_DISABLED',
+              metadata: {
+                containerInfo: 'human-readable-proj',
+                consumer: 'projects/123456789',
+              },
+            },
+          ],
+        }),
+        'p1',
+        ''
+      ),
+      'To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) on project human-readable-proj. To turn built-in metrics off, pass enableBuiltInMetrics: false to new Connector().',
+      'containerInfo takes precedence over consumer'
+    );
     t.ok(
       formatRemediationHint(
         Object.assign(new Error('universe domain mismatch'), {
@@ -835,5 +863,151 @@ t.test(
     await mgrErr.ensureInitialized();
     t.equal(errCloseCalls, 1, 'constructed client closed on init failure');
     await mgrErr.shutdown();
+  }
+);
+
+function buildSampleResourceMetrics(pointCount: number): ResourceMetrics {
+  const dataPoints = Array.from({length: pointCount}, (_, i) => ({
+    attributes: {
+      resource_container: 'my-project',
+      resource_id: `my-project:inst-${i}`,
+      client_uid: 'uid-1',
+      application_name: 'app',
+      region: 'us-central1',
+      client_region: 'us-central1',
+      compute_platform: 'gce',
+      connector_type: 'nodejs',
+      connector_version: '1.13.2',
+      database_engine_type: 'postgresql',
+      instance_auth_type: 'built_in',
+      instance_ip_type: 'public',
+      connection_part: '',
+      status: 'success',
+    },
+    startTime: [1700000000, 0] as [number, number],
+    endTime: [1700000001, 0] as [number, number],
+    value: i + 1,
+  }));
+
+  return {
+    resource: resourceFromAttributes({
+      'gcp.resource_type': MONITORED_RESOURCE,
+    }),
+    scopeMetrics: [
+      {
+        scope: {name: 'cloudsql.googleapis.com/client/connector'},
+        metrics: [
+          {
+            descriptor: {
+              name: 'open_connection_count',
+              type: InstrumentType.COUNTER,
+              description: '',
+              unit: '1',
+              valueType: ValueType.INT,
+              advice: {},
+            },
+            aggregationTemporality: AggregationTemporality.CUMULATIVE,
+            dataPointType: DataPointType.SUM,
+            isMonotonic: true,
+            dataPoints,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+t.test(
+  'ServiceTimeSeriesExporter.exportAsync splits batches, handles mid-batch timeout, skips while suspended, and recovers',
+  async t => {
+    const prevMaxBatch = telemetryConfig.maxBatchWrite;
+    const prevTransientInitial = telemetryConfig.transientInitialBackoffMs;
+    const prevJitter = telemetryConfig.backoffJitter;
+    const prevDebug = telemetryConfig.debugFn;
+    const debugMessages: string[] = [];
+    telemetryConfig.maxBatchWrite = 2;
+    telemetryConfig.transientInitialBackoffMs = 30;
+    telemetryConfig.backoffJitter = 0;
+    telemetryConfig.debugFn = (msg: string) => debugMessages.push(msg);
+    t.teardown(() => {
+      telemetryConfig.maxBatchWrite = prevMaxBatch;
+      telemetryConfig.transientInitialBackoffMs = prevTransientInitial;
+      telemetryConfig.backoffJitter = prevJitter;
+      telemetryConfig.debugFn = prevDebug;
+    });
+
+    // 1. Batch splitting (> maxBatchWrite).
+    const batchClient = new FakeMonitoringClient();
+    const batchExporter = new ServiceTimeSeriesExporter(
+      'my-project',
+      batchClient
+    );
+    await batchExporter.exportAsync(buildSampleResourceMetrics(5), 10_000);
+    t.same(
+      batchClient.requests.map(r => r.timeSeries?.length),
+      [2, 2, 1],
+      'splits 5 time series into batches of [2, 2, 1]'
+    );
+
+    // 2. Mid-batch timeout stops remaining batches and sets backoff.
+    let timeoutCalls = 0;
+    const slowClient: MonitoringClientLike = {
+      async createServiceTimeSeries() {
+        timeoutCalls += 1;
+        await new Promise(resolve => setTimeout(resolve, 40));
+      },
+      async close() {},
+    };
+    const timeoutExporter = new ServiceTimeSeriesExporter(
+      'my-project',
+      slowClient
+    );
+    await timeoutExporter.exportAsync(buildSampleResourceMetrics(4), 15);
+    t.equal(timeoutCalls, 1, 'stops before second batch after deadline passes');
+    t.equal(
+      timeoutExporter.getBackoffMsForTests(),
+      30,
+      'sets transient backoff on mid-batch timeout'
+    );
+
+    // 3. suspendedUntil skips exports until backoff elapses, then recovers.
+    let callNum = 0;
+    const flakyClient: MonitoringClientLike = {
+      async createServiceTimeSeries() {
+        callNum += 1;
+        if (callNum === 1) {
+          throw Object.assign(new Error('transient unavailable'), {
+            code: grpc.status.UNAVAILABLE,
+          });
+        }
+      },
+      async close() {},
+    };
+    const flakyExporter = new ServiceTimeSeriesExporter(
+      'my-project',
+      flakyClient
+    );
+    const singleMetric = buildSampleResourceMetrics(1);
+    await flakyExporter.exportAsync(singleMetric, 10_000);
+    t.equal(callNum, 1);
+    t.equal(flakyExporter.getBackoffMsForTests(), 30);
+
+    // Immediate retry while suspended is skipped without calling client.
+    await flakyExporter.exportAsync(singleMetric, 10_000);
+    t.equal(callNum, 1, 'export skipped while suspendedUntil is active');
+
+    // Wait for suspension window to expire, then verify recovery.
+    await new Promise(resolve => setTimeout(resolve, 45));
+    await flakyExporter.exportAsync(singleMetric, 10_000);
+    t.equal(callNum, 2, 'retries export after suspension expires');
+    t.equal(
+      flakyExporter.getBackoffMsForTests(),
+      0,
+      'resets backoff to 0 on recovery'
+    );
+    t.ok(
+      debugMessages.some(m => m.includes('export recovered')),
+      'logs recovery via debugFn'
+    );
   }
 );

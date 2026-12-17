@@ -88,7 +88,7 @@ t.test('default metrics gating for universe and custom endpoints', async t => {
   await cCustomOn.closeAsync();
 
   const cGapi = new Connector({
-    sqlAdminAPIEndpoint: 'https://staging-sqladmin.sandbox.googleapis.com',
+    sqlAdminAPIEndpoint: 'https://us-central1-sqladmin.googleapis.com',
   });
   t.equal(getTelemetry(cGapi).enabled, true);
   await cGapi.closeAsync();
@@ -509,5 +509,69 @@ t.test(
     t.equal(rec.openCount.length, 1);
     t.equal(rec.openCount[0].attemptStatus, STATUS_REFRESH_FAILED_ERROR);
     await connector.closeAsync();
+  }
+);
+
+t.test(
+  'concurrent closeAsync calls share one promise and await tunnel close before telemetry shutdown',
+  async t => {
+    setupCredentials(t);
+
+    const events: string[] = [];
+    let releaseTunnelClose!: () => void;
+    let tunnelCloseStarted!: () => void;
+    const tunnelCloseStartedPromise = new Promise<void>(resolve => {
+      tunnelCloseStarted = resolve;
+    });
+    const tunnelCloseGate = new Promise<void>(resolve => {
+      releaseTunnelClose = resolve;
+    });
+
+    const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/sql-data-client': {
+        SqlDataClient: class {
+          async start() {
+            return 54321;
+          }
+          async close() {
+            events.push('tunnel.close:start');
+            tunnelCloseStarted();
+            await tunnelCloseGate;
+            events.push('tunnel.close:end');
+          }
+        },
+      },
+    });
+
+    const connector = new MockConnector();
+    await connector.getOptions({
+      instanceConnectionName: 'my-project:us-east1:my-instance',
+      ipType: IpAddressTypes.SQL_DATA,
+    });
+
+    const telemetry = getTelemetry(connector);
+    const origShutdown = telemetry.shutdown.bind(telemetry);
+    telemetry.shutdown = async () => {
+      events.push('telemetry.shutdown');
+      await origShutdown();
+    };
+
+    const p1 = connector.closeAsync();
+    await tunnelCloseStartedPromise;
+    const p2 = connector.closeAsync();
+    t.equal(p1, p2, 'concurrent closeAsync calls share the same promise');
+    t.same(
+      events,
+      ['tunnel.close:start'],
+      'telemetry.shutdown has not started while tunnel.close is pending'
+    );
+
+    releaseTunnelClose();
+    await Promise.all([p1, p2]);
+    t.same(events, [
+      'tunnel.close:start',
+      'tunnel.close:end',
+      'telemetry.shutdown',
+    ]);
   }
 );
