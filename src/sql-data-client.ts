@@ -26,6 +26,39 @@ import {CloudSQLConnectorError} from './errors';
 const AUTH_TOKEN_LENGTH = 32;
 const DEFAULT_MAX_PENDING_AUTH_SOCKETS = 256;
 
+const GRPC_STATUS_NAME_TO_CODE: Readonly<Record<string, number>> = {
+  OK: grpc.status.OK,
+  CANCELLED: grpc.status.CANCELLED,
+  UNKNOWN: grpc.status.UNKNOWN,
+  INVALID_ARGUMENT: grpc.status.INVALID_ARGUMENT,
+  DEADLINE_EXCEEDED: grpc.status.DEADLINE_EXCEEDED,
+  NOT_FOUND: grpc.status.NOT_FOUND,
+  ALREADY_EXISTS: grpc.status.ALREADY_EXISTS,
+  PERMISSION_DENIED: grpc.status.PERMISSION_DENIED,
+  RESOURCE_EXHAUSTED: grpc.status.RESOURCE_EXHAUSTED,
+  FAILED_PRECONDITION: grpc.status.FAILED_PRECONDITION,
+  ABORTED: grpc.status.ABORTED,
+  OUT_OF_RANGE: grpc.status.OUT_OF_RANGE,
+  UNIMPLEMENTED: grpc.status.UNIMPLEMENTED,
+  INTERNAL: grpc.status.INTERNAL,
+  UNAVAILABLE: grpc.status.UNAVAILABLE,
+  DATA_LOSS: grpc.status.DATA_LOSS,
+  UNAUTHENTICATED: grpc.status.UNAUTHENTICATED,
+};
+
+function resolveGrpcStatusCode(rawCode: unknown): number | undefined {
+  if (typeof rawCode === 'number') {
+    return rawCode;
+  }
+  if (
+    typeof rawCode === 'string' &&
+    Object.prototype.hasOwnProperty.call(GRPC_STATUS_NAME_TO_CODE, rawCode)
+  ) {
+    return GRPC_STATUS_NAME_TO_CODE[rawCode];
+  }
+  return undefined;
+}
+
 export interface SqlDataConnectionHooks {
   onSuccess?: () => void;
   onInitialError?: (err: Error) => void;
@@ -369,19 +402,7 @@ export class SqlDataClient {
         if (response.terminateSession) {
           hadError = true;
           const status = response.terminateSession.status;
-          const rawCode = status?.code;
-          const numericCode =
-            typeof rawCode === 'number'
-              ? rawCode
-              : typeof rawCode === 'string' &&
-                  rawCode in grpc.status &&
-                  typeof (grpc.status as unknown as Record<string, unknown>)[
-                    rawCode
-                  ] === 'number'
-                ? ((grpc.status as unknown as Record<string, unknown>)[
-                    rawCode
-                  ] as number)
-                : undefined;
+          const numericCode = resolveGrpcStatusCode(status?.code);
           const code = status ? status.code : 'UNKNOWN';
           const msg = status ? status.message : 'Session terminated by server';
           const termErr = Object.assign(
@@ -393,11 +414,7 @@ export class SqlDataClient {
           if (!isEstablished) {
             hooks?.onInitialError?.(termErr);
           }
-          if (
-            status &&
-            (numericCode === grpc.status.RESOURCE_EXHAUSTED ||
-              (status.code as unknown as string) === 'RESOURCE_EXHAUSTED')
-          ) {
+          if (numericCode === grpc.status.RESOURCE_EXHAUSTED) {
             this.onResourceExhausted?.(termErr);
           }
           socket.destroy(termErr);

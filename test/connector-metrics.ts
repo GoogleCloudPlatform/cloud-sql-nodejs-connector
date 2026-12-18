@@ -28,9 +28,28 @@ import {
   STATUS_REFRESH_FAILED_ERROR,
   STATUS_RESOURCE_EXHAUSTED,
   TelemetryManager,
+  TelemetryManagerOptions,
 } from '../src/telemetry';
+import * as telemetryModule from '../src/telemetry';
 import {CA_CERT, CLIENT_CERT, CLIENT_KEY} from './fixtures/certs';
 import {setupCredentials} from './fixtures/setup-credentials';
+
+class StubTelemetryManager extends TelemetryManager {
+  constructor(opts: TelemetryManagerOptions) {
+    super({
+      ...opts,
+      monitoringClientFactory: () => {
+        throw new Error('no Cloud Monitoring client in unit tests');
+      },
+      metadataFetcher: async () => undefined,
+    });
+  }
+}
+
+const stubTelemetryModule = {
+  ...telemetryModule,
+  TelemetryManager: StubTelemetryManager,
+};
 
 function getTelemetry(connector: Connector): TelemetryManager {
   return (connector as unknown as {telemetry: TelemetryManager}).telemetry;
@@ -80,12 +99,41 @@ t.test('default metrics gating for universe and custom endpoints', async t => {
   t.equal(getTelemetry(cCustom).enabled, false);
   await cCustom.closeAsync();
 
-  const cCustomOn = new Connector({
+  const cCustomSqlData = new Connector({
+    sqlDataEndpoint: 'https://custom-sqldata.internal.example',
+  });
+  t.equal(getTelemetry(cCustomSqlData).enabled, false);
+  await cCustomSqlData.closeAsync();
+
+  const cCustomOnDefaultUniverse = new Connector({
     sqlAdminAPIEndpoint: 'https://custom.internal.example',
     enableBuiltInMetrics: true,
   });
-  t.equal(getTelemetry(cCustomOn).enabled, true);
-  await cCustomOn.closeAsync();
+  t.equal(
+    getTelemetry(cCustomOnDefaultUniverse).enabled,
+    false,
+    'refuses export when custom non-default endpoint is paired with default universe'
+  );
+  await cCustomOnDefaultUniverse.closeAsync();
+
+  const cCustomSqlDataOnDefaultUniverse = new Connector({
+    sqlDataEndpoint: 'https://custom-sqldata.internal.example',
+    enableBuiltInMetrics: true,
+  });
+  t.equal(
+    getTelemetry(cCustomSqlDataOnDefaultUniverse).enabled,
+    false,
+    'refuses export when custom sqlDataEndpoint is paired with default universe'
+  );
+  await cCustomSqlDataOnDefaultUniverse.closeAsync();
+
+  const cCustomOnCustomUniverse = new Connector({
+    sqlAdminAPIEndpoint: 'https://sqladmin.example-universe.com',
+    universeDomain: 'example-universe.com',
+    enableBuiltInMetrics: true,
+  });
+  t.equal(getTelemetry(cCustomOnCustomUniverse).enabled, true);
+  await cCustomOnCustomUniverse.closeAsync();
 
   const cGapi = new Connector({
     sqlAdminAPIEndpoint: 'https://us-central1-sqladmin.googleapis.com',
@@ -136,6 +184,7 @@ t.test(
     fakeSocket.destroy = () => {};
 
     const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/telemetry': stubTelemetryModule,
       '../src/sqladmin-fetcher': {
         CONNECTOR_VERSION: '1.13.2',
         SQLAdminFetcher: class {
@@ -338,6 +387,7 @@ t.test(
 
     let activeStream: Duplex | undefined;
     const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/telemetry': stubTelemetryModule,
       '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
         '@google-cloud/sql': {
           v1beta4: {
@@ -410,6 +460,7 @@ t.test(
 
     let activeStream: Duplex | undefined;
     const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/telemetry': stubTelemetryModule,
       '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
         '@google-cloud/sql': {
           v1beta4: {
@@ -466,6 +517,7 @@ t.test(
     setupCredentials(t);
 
     const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/telemetry': stubTelemetryModule,
       '../src/sqladmin-fetcher': {
         CONNECTOR_VERSION: '1.13.2',
         SQLAdminFetcher: class {
@@ -528,6 +580,7 @@ t.test(
     });
 
     const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/telemetry': stubTelemetryModule,
       '../src/sql-data-client': {
         SqlDataClient: class {
           async start() {
@@ -573,5 +626,55 @@ t.test(
       'tunnel.close:end',
       'telemetry.shutdown',
     ]);
+  }
+);
+
+t.test(
+  'closeAsync during getOptions and tunnel.start throws ERRCLOSED without leaking SqlDataClient',
+  async t => {
+    setupCredentials(t);
+
+    let releaseStart!: () => void;
+    let startEntered!: () => void;
+    const startEnteredPromise = new Promise<void>(resolve => {
+      startEntered = resolve;
+    });
+    const startGate = new Promise<void>(resolve => {
+      releaseStart = resolve;
+    });
+    let closeCount = 0;
+
+    const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/telemetry': stubTelemetryModule,
+      '../src/sql-data-client': {
+        SqlDataClient: class {
+          async start() {
+            startEntered();
+            await startGate;
+            return 54321;
+          }
+          async close() {
+            closeCount += 1;
+          }
+        },
+      },
+    });
+
+    const connector = new MockConnector();
+    const optsPromise = connector.getOptions({
+      instanceConnectionName: 'my-project:us-east1:my-instance',
+      ipType: IpAddressTypes.SQL_DATA,
+    });
+    await startEnteredPromise;
+
+    const closePromise = connector.closeAsync();
+    releaseStart();
+
+    await t.rejects(optsPromise, {code: 'ERRCLOSED'});
+    await closePromise;
+    t.ok(
+      closeCount >= 1,
+      'SqlDataClient.close() called when connector closed during tunnel.start()'
+    );
   }
 );

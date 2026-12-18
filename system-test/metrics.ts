@@ -13,20 +13,30 @@
 // limitations under the License.
 
 import {randomUUID} from 'node:crypto';
-import {MetricServiceClient} from '@google-cloud/monitoring';
+import {MetricServiceClient, protos} from '@google-cloud/monitoring';
+import {Connector, IpAddressTypes} from '@google-cloud/cloud-sql-connector';
 import pg from 'pg';
 import t from 'tap';
-import {Connector, IpAddressTypes} from '../src/index';
-import {telemetryConfig} from '../src/telemetry';
 
 const {Pool} = pg;
 
+const OPEN_CONNECTION_COUNT =
+  'cloudsql.googleapis.com/client/connector/open_connection_count';
+const CONNECT_LATENCIES =
+  'cloudsql.googleapis.com/client/connector/connect_latencies';
+const OPEN_CONNECTIONS =
+  'cloudsql.googleapis.com/client/connector/open_connections';
+const CLOSED_CONNECTION_COUNT =
+  'cloudsql.googleapis.com/client/connector/closed_connection_count';
+const CONNECTION_DURATIONS =
+  'cloudsql.googleapis.com/client/connector/connection_durations';
+
 const EXPECTED_METRICS = [
-  'cloudsql.googleapis.com/client/connector/open_connection_count',
-  'cloudsql.googleapis.com/client/connector/connect_latencies',
-  'cloudsql.googleapis.com/client/connector/open_connections',
-  'cloudsql.googleapis.com/client/connector/closed_connection_count',
-  'cloudsql.googleapis.com/client/connector/connection_durations',
+  OPEN_CONNECTION_COUNT,
+  CONNECT_LATENCIES,
+  OPEN_CONNECTIONS,
+  CLOSED_CONNECTION_COUNT,
+  CONNECTION_DURATIONS,
 ];
 
 t.test(
@@ -39,15 +49,15 @@ t.test(
     const appName = `nodejs-metrics-e2e-${randomUUID().slice(0, 8)}`;
 
     const prevQuotaProject = process.env.GOOGLE_CLOUD_QUOTA_PROJECT;
-    const prevShutdownTimeoutMs = telemetryConfig.shutdownTimeoutMs;
-    const prevExportTimeoutMs = telemetryConfig.exportTimeoutMs;
     process.env.GOOGLE_CLOUD_QUOTA_PROJECT = quotaProject;
-    telemetryConfig.shutdownTimeoutMs = 30_000;
-    telemetryConfig.exportTimeoutMs = 30_000;
 
     let connector: Connector | undefined;
     let pool: pg.Pool | undefined;
     let client: MetricServiceClient | undefined;
+    const observed = new Map<
+      string,
+      protos.google.monitoring.v3.ITimeSeries[]
+    >();
     const remaining = new Set(EXPECTED_METRICS);
 
     try {
@@ -69,8 +79,6 @@ t.test(
       await pool.query('SELECT 1');
       await pool.end();
       pool = undefined;
-      // Flush all 5 metrics in one deterministic batch on closeAsync with a
-      // 30s timeout budget (plenty for cold WIF token exchange).
       await connector.closeAsync();
       connector = undefined;
 
@@ -94,6 +102,7 @@ t.test(
             },
           });
           if (series.length > 0) {
+            observed.set(metricType, series);
             remaining.delete(metricType);
           }
         }
@@ -111,8 +120,6 @@ t.test(
           try {
             await client?.close();
           } finally {
-            telemetryConfig.shutdownTimeoutMs = prevShutdownTimeoutMs;
-            telemetryConfig.exportTimeoutMs = prevExportTimeoutMs;
             if (prevQuotaProject === undefined) {
               delete process.env.GOOGLE_CLOUD_QUOTA_PROJECT;
             } else {
@@ -122,10 +129,41 @@ t.test(
         }
       }
     }
+
     t.same(
       [...remaining],
       [],
       `expected all 5 Cloud Monitoring metrics for ${appName}`
+    );
+    for (const metricType of EXPECTED_METRICS) {
+      const seriesList = observed.get(metricType) ?? [];
+      t.ok(seriesList.length > 0, `observed ${metricType}`);
+      for (const ts of seriesList) {
+        t.equal(
+          ts.resource?.labels?.connector_type,
+          'nodejs',
+          `${metricType}: connector_type`
+        );
+        t.equal(
+          ts.resource?.labels?.database_engine_type,
+          'postgresql',
+          `${metricType}: database_engine_type`
+        );
+      }
+    }
+
+    const openCountSeries = observed.get(OPEN_CONNECTION_COUNT) ?? [];
+    t.ok(
+      openCountSeries.some(ts => ts.metric?.labels?.status === 'success'),
+      'open_connection_count has status="success"'
+    );
+
+    const openGaugeSeries = observed.get(OPEN_CONNECTIONS) ?? [];
+    t.ok(
+      openGaugeSeries.some(
+        ts => Number(ts.points?.[0]?.value?.int64Value) === 0
+      ),
+      'open_connections drained to 0'
     );
   }
 );

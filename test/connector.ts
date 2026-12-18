@@ -21,7 +21,6 @@ import {AuthClient} from 'google-auth-library';
 import t from 'tap';
 import {Connector, ConnectorOptions, cooldownBackoff} from '../src/connector';
 import * as telemetryModule from '../src/telemetry';
-import {telemetryConfig} from '../src/telemetry';
 import {setupCredentials} from './fixtures/setup-credentials';
 import {setUniverseDomainEnv} from './fixtures/setup-universe-domain';
 import {IpAddressTypes} from '../src/ip-addresses';
@@ -32,20 +31,22 @@ import * as sqlDataClientModule from '../src/sql-data-client';
 import {SqlDataClientOptions} from '../src/sql-data-client';
 import {SocketOptions} from '../src/socket';
 
-function stubTelemetry(test: {teardown: (fn: () => void) => void}): void {
-  const prevFactory = telemetryConfig.monitoringClientFactory;
-  const prevMeta = telemetryConfig.metadataFetcher;
-  telemetryConfig.monitoringClientFactory = () => {
-    throw new Error('no Cloud Monitoring client in unit tests');
-  };
-  telemetryConfig.metadataFetcher = async () => undefined;
-  test.teardown(() => {
-    telemetryConfig.monitoringClientFactory = prevFactory;
-    telemetryConfig.metadataFetcher = prevMeta;
-  });
+class StubTelemetryManager extends telemetryModule.TelemetryManager {
+  constructor(opts: telemetryModule.TelemetryManagerOptions) {
+    super({
+      ...opts,
+      monitoringClientFactory: () => {
+        throw new Error('no Cloud Monitoring client in unit tests');
+      },
+      metadataFetcher: async () => undefined,
+    });
+  }
 }
 
-stubTelemetry(t);
+const stubTelemetryModule = {
+  ...telemetryModule,
+  TelemetryManager: StubTelemetryManager,
+};
 
 // Reuse already-loaded heavy modules across t.mockRequire('../src/connector')
 // calls unless overridden by a test's mocks, avoiding ~35 redundant ts-node
@@ -55,7 +56,7 @@ function mockConnector(
   mocks: Record<string, unknown>
 ): {Connector: typeof Connector} {
   return test.mockRequire('../src/connector', {
-    '../src/telemetry': telemetryModule,
+    '../src/telemetry': stubTelemetryModule,
     '../src/sql-data-client': sqlDataClientModule,
     ...mocks,
   });

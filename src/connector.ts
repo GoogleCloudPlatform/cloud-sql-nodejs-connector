@@ -313,8 +313,24 @@ export interface ConnectorOptions {
   sqlDataKeepAliveTimeMs?: number;
   sqlDataKeepAliveTimeoutMs?: number;
   resourceExhaustedCooldownPeriod?: number;
+  /**
+   * Controls built-in client-side Cloud Monitoring metrics exported under
+   * `cloudsql.googleapis.com/client/connector/`. Defaults to `true` in the
+   * default `googleapis.com` universe with standard endpoints, and `false` in
+   * custom universes or when a custom non-default endpoint is configured.
+   */
   enableBuiltInMetrics?: boolean;
+  /**
+   * Optional application identifier attached as the `application_name` label
+   * on the `cloudsql.googleapis.com/InstanceClient` monitored resource.
+   */
   applicationName?: string;
+  /**
+   * Optional override for the `compute_platform` label on the
+   * `cloudsql.googleapis.com/InstanceClient` monitored resource. Must be a
+   * valid {@link ComputePlatform} value (case-insensitive); auto-detected from
+   * the runtime environment when omitted.
+   */
   computePlatform?: ComputePlatform | string;
 }
 
@@ -375,6 +391,7 @@ export class Connector {
       computePlatform: opts.computePlatform,
       universeDomain: opts.universeDomain,
       sqlAdminAPIEndpoint: opts.sqlAdminAPIEndpoint,
+      sqlDataEndpoint: opts.sqlDataEndpoint,
       userAgent: opts.userAgent,
       metricsAuth: this.sqlAdminFetcher.metricsAuth,
       usedDefaultCredentials: this.sqlAdminFetcher.usedDefaultCredentials,
@@ -435,6 +452,12 @@ export class Connector {
     }
 
     await this.telemetry.ensureInitialized();
+    if (instances.isClosed()) {
+      throw new CloudSQLConnectorError({
+        code: 'ERRCLOSED',
+        message: 'The connector was closed.',
+      });
+    }
     const startTimeMs = Date.now();
 
     const instanceInfo = await resolveInstanceName(
@@ -496,8 +519,10 @@ export class Connector {
     };
 
     if (ipType === IpAddressTypes.SQL_DATA) {
+      let sqlDataMetadataRefresh = false;
       try {
         if (instanceInfo.domainName) {
+          sqlDataMetadataRefresh = true;
           const verifiedDbVersion =
             await this.verifySqlDataDomainName(instanceInfo);
           if (verifiedDbVersion) {
@@ -510,6 +535,7 @@ export class Connector {
           }
         }
         if (resolvedOpts.domainName) {
+          sqlDataMetadataRefresh = true;
           await instances.loadInstance(resolvedOpts);
           const loadedSqlDataInstance =
             instances.getEntry(resolvedOpts)?.instance;
@@ -522,6 +548,7 @@ export class Connector {
             );
           }
         }
+        sqlDataMetadataRefresh = false;
         return await this.developerEditionOptions(
           connectionName,
           instances,
@@ -539,7 +566,8 @@ export class Connector {
           opts.authType,
           IpAddressTypes.SQL_DATA,
           startTimeMs,
-          err
+          err,
+          sqlDataMetadataRefresh
         );
         throw err;
       }
@@ -548,8 +576,13 @@ export class Connector {
     try {
       await instances.loadInstance(resolvedOpts);
     } catch (err) {
+      const currentRecorder = this.telemetry.getRecorder(
+        instanceInfo.projectId,
+        instanceInfo.regionId,
+        instanceInfo.instanceId
+      );
       this.recordDialFailure(
-        recorder,
+        currentRecorder,
         opts.authType,
         ipType,
         startTimeMs,
@@ -855,6 +888,13 @@ export class Connector {
       opts.resourceExhaustedCooldownPeriod ??
       this.resourceExhaustedCooldownPeriod;
 
+    if (instances.isClosed()) {
+      throw new CloudSQLConnectorError({
+        code: 'ERRCLOSED',
+        message: 'The connector was closed.',
+      });
+    }
+
     let tunnel = this.sqlDataTunnels.get(connectionName);
     if (!tunnel) {
       const getDirectSocket = async () => {
@@ -919,7 +959,24 @@ export class Connector {
       this.sqlDataTunnels.set(connectionName, tunnel);
     }
 
-    await tunnel.start();
+    try {
+      await tunnel.start();
+    } catch (err) {
+      if (instances.isClosed()) {
+        this.sqlDataTunnels.delete(connectionName);
+        await tunnel.close().catch(() => undefined);
+      }
+      throw err;
+    }
+
+    if (instances.isClosed()) {
+      this.sqlDataTunnels.delete(connectionName);
+      await tunnel.close().catch(() => undefined);
+      throw new CloudSQLConnectorError({
+        code: 'ERRCLOSED',
+        message: 'The connector was closed.',
+      });
+    }
 
     return {
       stream: () => {
@@ -1183,7 +1240,11 @@ export class Connector {
     void this.telemetry.shutdown();
   }
 
-  // Close the connector and await the bounded final flush of built-in metrics.
+  /**
+   * Closes the connector, tears down open local proxies and SQL Data tunnels,
+   * and awaits the bounded final flush of built-in Cloud Monitoring metrics.
+   * Safe to call concurrently or repeatedly.
+   */
   closeAsync(): Promise<void> {
     if (this.closePromise) {
       return this.closePromise;

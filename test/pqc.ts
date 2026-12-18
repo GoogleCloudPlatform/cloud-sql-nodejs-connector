@@ -254,7 +254,7 @@ t.test('PQC TLS 1.3 key exchange and classical fallback', async t => {
         ),
       });
 
-      const connector = new Connector();
+      const connector = new Connector({enableBuiltInMetrics: false});
       t.teardown(() => connector.close());
 
       const driverOpts = await connector.getOptions({

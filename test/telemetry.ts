@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import * as http from 'node:http';
+import {AddressInfo} from 'node:net';
 import * as grpc from '@grpc/grpc-js';
 import {protos} from '@google-cloud/monitoring';
 import {ValueType} from '@opentelemetry/api';
@@ -22,7 +24,7 @@ import {
   InstrumentType,
   ResourceMetrics,
 } from '@opentelemetry/sdk-metrics';
-import {GoogleAuth, JWT} from 'google-auth-library';
+import {AuthClient, GoogleAuth, JWT} from 'google-auth-library';
 import t from 'tap';
 import {AuthTypes} from '../src/auth-types';
 import {CloudSQLConnectorError} from '../src/errors';
@@ -35,18 +37,27 @@ import {
   CONNECT_LATENCY_BUCKETS_MS,
   CONNECT_SUCCESS,
   CONNECTION_DURATION_BUCKETS_S,
+  createIsolatedMetricsAuth,
+  cumulativeInterval,
+  DEFAULT_PERMANENT_INITIAL_BACKOFF_MS,
   detectComputePlatformFromEnv,
   detectDatabaseEngineType,
   formatRemediationHint,
   ipTypeValue,
   isDefaultUniverseEndpoint,
+  MAX_PROJECT_PROVIDERS,
+  METADATA_UNIVERSE_PATH,
+  METADATA_ZONE_PATH,
   MONITORED_RESOURCE,
   MONITORING_WRITE_SCOPE,
   MonitoringClientLike,
+  NullMetricRecorder,
   parseClientRegionFromZone,
   parseComputePlatform,
   PART_CLIENT_TO_PROXY,
+  queryMetadataHttp,
   resetPermanentErrorWarningForTests,
+  sanitizeLogValue,
   ServiceTimeSeriesExporter,
   STATUS_API_CALL_FAILED,
   STATUS_AUTH_ERROR,
@@ -55,11 +66,33 @@ import {
   STATUS_RESOURCE_EXHAUSTED,
   STATUS_UNKNOWN_ERROR,
   STATUS_USER_ERROR,
-  telemetryConfig,
   TelemetryManager,
   TelemetryProvider,
   UNKNOWN_VALUE,
 } from '../src/telemetry';
+
+class StubAuthClient extends AuthClient {
+  readonly universeDomain: string;
+  constructor(universeDomain = 'googleapis.com') {
+    super();
+    this.universeDomain = universeDomain;
+  }
+  async getAccessToken() {
+    return {token: 'test-token', res: null};
+  }
+  async getRequestHeaders() {
+    return new Headers({Authorization: 'Bearer test-token'});
+  }
+  async request(): Promise<never> {
+    throw new Error('unexpected request');
+  }
+}
+
+function makeTestAuth(
+  universeDomain = 'googleapis.com'
+): GoogleAuth<AuthClient> {
+  return new GoogleAuth({authClient: new StubAuthClient(universeDomain)});
+}
 
 class FakeMonitoringClient implements MonitoringClientLike {
   requests: protos.google.monitoring.v3.ICreateTimeSeriesRequest[] = [];
@@ -398,10 +431,7 @@ t.test(
   async t => {
     resetPermanentErrorWarningForTests();
     const warnings: string[] = [];
-    const prevWarn = telemetryConfig.warnFn;
-    telemetryConfig.warnFn = (msg: string) => warnings.push(msg);
     t.teardown(() => {
-      telemetryConfig.warnFn = prevWarn;
       resetPermanentErrorWarningForTests();
     });
 
@@ -409,7 +439,8 @@ t.test(
     const exporter = new ServiceTimeSeriesExporter(
       'my-project',
       client,
-      'sa@my-project.iam.gserviceaccount.com'
+      'sa@my-project.iam.gserviceaccount.com',
+      {warnFn: (msg: string) => warnings.push(msg)}
     );
 
     const permErr = Object.assign(new Error('Permission denied\ndetails'), {
@@ -424,8 +455,7 @@ t.test(
     t.ok(warnings[0].includes('enableBuiltInMetrics: false'));
     t.notOk(warnings[0].includes('\n'), 'single-line warning');
     t.ok(
-      exporter.getBackoffMsForTests() >=
-        telemetryConfig.permanentInitialBackoffMs
+      exporter.getBackoffMsForTests() >= DEFAULT_PERMANENT_INITIAL_BACKOFF_MS
     );
 
     // Remediation variants.
@@ -516,15 +546,6 @@ t.test(
 t.test(
   'TelemetryManager isolates caller GoogleAuth and JWT AuthClient from MetricServiceClient mutation',
   async t => {
-    const prevFactory = telemetryConfig.monitoringClientFactory;
-    const prevMeta = telemetryConfig.metadataFetcher;
-    telemetryConfig.monitoringClientFactory = undefined;
-    telemetryConfig.metadataFetcher = async () => undefined;
-    t.teardown(() => {
-      telemetryConfig.monitoringClientFactory = prevFactory;
-      telemetryConfig.metadataFetcher = prevMeta;
-    });
-
     const callerJwt = new JWT({
       email: 'test@example.iam.gserviceaccount.com',
       key: 'not-used-in-init',
@@ -534,6 +555,7 @@ t.test(
     const mgr1 = new TelemetryManager({
       metricsAuth: callerAuth,
       usedDefaultCredentials: false,
+      metadataFetcher: async () => undefined,
     });
     await mgr1.ensureInitialized();
     await mgr1.shutdown();
@@ -573,6 +595,7 @@ t.test(
     const mgr2 = new TelemetryManager({
       metricsAuth: fetcher.metricsAuth,
       usedDefaultCredentials: fetcher.usedDefaultCredentials,
+      metadataFetcher: async () => undefined,
     });
     await mgr2.ensureInitialized();
     await mgr2.shutdown();
@@ -598,25 +621,9 @@ t.test(
 t.test(
   'TelemetryManager sets libName, libVersion, userAgent and skips email metadata off-GCP',
   async t => {
-    const prevFactory = telemetryConfig.monitoringClientFactory;
-    const prevMeta = telemetryConfig.metadataFetcher;
     const prevCreds = process.env.GOOGLE_APPLICATION_CREDENTIALS;
     delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
-
-    let capturedOpts: Record<string, unknown> | undefined;
-    const fetchedUrls: string[] = [];
-    const client = new FakeMonitoringClient();
-    telemetryConfig.monitoringClientFactory = opts => {
-      capturedOpts = opts;
-      return client;
-    };
-    telemetryConfig.metadataFetcher = async url => {
-      fetchedUrls.push(url);
-      return undefined;
-    };
     t.teardown(() => {
-      telemetryConfig.monitoringClientFactory = prevFactory;
-      telemetryConfig.metadataFetcher = prevMeta;
       if (prevCreds === undefined) {
         delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
       } else {
@@ -624,10 +631,22 @@ t.test(
       }
     });
 
+    let capturedOpts: Record<string, unknown> | undefined;
+    const fetchedPaths: string[] = [];
+    const client = new FakeMonitoringClient();
+
     const mgr = new TelemetryManager({
-      metricsAuth: new GoogleAuth(),
+      metricsAuth: makeTestAuth(),
       usedDefaultCredentials: true,
       userAgent: 'custom-app/1.0',
+      monitoringClientFactory: opts => {
+        capturedOpts = opts;
+        return client;
+      },
+      metadataFetcher: async path => {
+        fetchedPaths.push(path);
+        return undefined;
+      },
     });
     await mgr.ensureInitialized();
     await mgr.shutdown();
@@ -636,30 +655,23 @@ t.test(
     t.equal(capturedOpts?.libVersion, CONNECTOR_VERSION);
     t.equal(capturedOpts?.['grpc.primary_user_agent'], 'custom-app/1.0');
     t.equal(
-      fetchedUrls.length,
+      fetchedPaths.length,
       1,
       'only zone metadata queried when off-GCP (email metadata skipped)'
     );
-    t.ok(fetchedUrls[0].endsWith('/instance/zone'));
+    t.equal(fetchedPaths[0], METADATA_ZONE_PATH);
   }
 );
 
 t.test(
   'immutable recorder on database_engine_type upgrade keeps open_connections balanced',
   async t => {
-    const prevFactory = telemetryConfig.monitoringClientFactory;
-    const prevMeta = telemetryConfig.metadataFetcher;
     const client = new FakeMonitoringClient();
-    telemetryConfig.monitoringClientFactory = () => client;
-    telemetryConfig.metadataFetcher = async () => undefined;
-    t.teardown(() => {
-      telemetryConfig.monitoringClientFactory = prevFactory;
-      telemetryConfig.metadataFetcher = prevMeta;
-    });
-
     const mgr = new TelemetryManager({
-      metricsAuth: new GoogleAuth(),
+      metricsAuth: makeTestAuth(),
       usedDefaultCredentials: false,
+      monitoringClientFactory: () => client,
+      metadataFetcher: async () => undefined,
     });
     await mgr.ensureInitialized();
 
@@ -801,8 +813,6 @@ t.test(
 t.test(
   'TelemetryManager handles initialize/shutdown race without leaking client',
   async t => {
-    const prevFactory = telemetryConfig.monitoringClientFactory;
-    const prevMeta = telemetryConfig.metadataFetcher;
     let releaseInit!: () => void;
     let initStarted!: () => void;
     const initStartedPromise = new Promise<void>(resolve => {
@@ -813,25 +823,20 @@ t.test(
     });
 
     let closeCalls = 0;
-    telemetryConfig.monitoringClientFactory = () => ({
-      async initialize() {
-        initStarted();
-        await initGate;
-      },
-      async createServiceTimeSeries() {},
-      async close() {
-        closeCalls += 1;
-      },
-    });
-    telemetryConfig.metadataFetcher = async () => undefined;
-    t.teardown(() => {
-      telemetryConfig.monitoringClientFactory = prevFactory;
-      telemetryConfig.metadataFetcher = prevMeta;
-    });
-
     const mgr = new TelemetryManager({
-      metricsAuth: new GoogleAuth(),
+      metricsAuth: makeTestAuth(),
       usedDefaultCredentials: false,
+      monitoringClientFactory: () => ({
+        async initialize() {
+          initStarted();
+          await initGate;
+        },
+        async createServiceTimeSeries() {},
+        async close() {
+          closeCalls += 1;
+        },
+      }),
+      metadataFetcher: async () => undefined,
     });
     const ensurePromise = mgr.ensureInitialized();
     await initStartedPromise;
@@ -847,22 +852,49 @@ t.test(
 
     // Error during client.initialize() also closes the constructed client.
     let errCloseCalls = 0;
-    telemetryConfig.monitoringClientFactory = () => ({
-      async initialize() {
-        throw new Error('init boom');
-      },
-      async createServiceTimeSeries() {},
-      async close() {
-        errCloseCalls += 1;
-      },
-    });
     const mgrErr = new TelemetryManager({
-      metricsAuth: new GoogleAuth(),
+      metricsAuth: makeTestAuth(),
       usedDefaultCredentials: false,
+      monitoringClientFactory: () => ({
+        async initialize() {
+          throw new Error('init boom');
+        },
+        async createServiceTimeSeries() {},
+        async close() {
+          errCloseCalls += 1;
+        },
+      }),
+      metadataFetcher: async () => undefined,
     });
     await mgrErr.ensureInitialized();
     t.equal(errCloseCalls, 1, 'constructed client closed on init failure');
     await mgrErr.shutdown();
+
+    // Hanging client.initialize() times out and closes the client cleanly.
+    let timeoutCloseCalls = 0;
+    const mgrTimeout = new TelemetryManager({
+      metricsAuth: makeTestAuth(),
+      usedDefaultCredentials: false,
+      clientInitTimeoutMs: 25,
+      monitoringClientFactory: () => ({
+        async initialize() {
+          await new Promise(() => {});
+        },
+        async createServiceTimeSeries() {},
+        async close() {
+          timeoutCloseCalls += 1;
+        },
+      }),
+      metadataFetcher: async () => undefined,
+    });
+    const keepAlive = setTimeout(() => {}, 1_000);
+    try {
+      await mgrTimeout.ensureInitialized();
+    } finally {
+      clearTimeout(keepAlive);
+    }
+    t.equal(timeoutCloseCalls, 1, 'hanging client closed on init timeout');
+    await mgrTimeout.shutdown();
   }
 );
 
@@ -920,33 +952,42 @@ function buildSampleResourceMetrics(pointCount: number): ResourceMetrics {
 t.test(
   'ServiceTimeSeriesExporter.exportAsync splits batches, handles mid-batch timeout, skips while suspended, and recovers',
   async t => {
-    const prevMaxBatch = telemetryConfig.maxBatchWrite;
-    const prevTransientInitial = telemetryConfig.transientInitialBackoffMs;
-    const prevJitter = telemetryConfig.backoffJitter;
-    const prevDebug = telemetryConfig.debugFn;
     const debugMessages: string[] = [];
-    telemetryConfig.maxBatchWrite = 2;
-    telemetryConfig.transientInitialBackoffMs = 30;
-    telemetryConfig.backoffJitter = 0;
-    telemetryConfig.debugFn = (msg: string) => debugMessages.push(msg);
-    t.teardown(() => {
-      telemetryConfig.maxBatchWrite = prevMaxBatch;
-      telemetryConfig.transientInitialBackoffMs = prevTransientInitial;
-      telemetryConfig.backoffJitter = prevJitter;
-      telemetryConfig.debugFn = prevDebug;
-    });
+    const exporterOpts = {
+      maxBatchWrite: 2,
+      transientInitialBackoffMs: 30,
+      backoffJitter: 0,
+      debugFn: (msg: string) => debugMessages.push(msg),
+    };
 
     // 1. Batch splitting (> maxBatchWrite).
     const batchClient = new FakeMonitoringClient();
     const batchExporter = new ServiceTimeSeriesExporter(
       'my-project',
-      batchClient
+      batchClient,
+      '',
+      exporterOpts
     );
     await batchExporter.exportAsync(buildSampleResourceMetrics(5), 10_000);
     t.same(
       batchClient.requests.map(r => r.timeSeries?.length),
       [2, 2, 1],
       'splits 5 time series into batches of [2, 2, 1]'
+    );
+
+    // 1b. Non-positive maxBatchWrite is clamped to 1 (no infinite loop).
+    const clampClient = new FakeMonitoringClient();
+    const clampExporter = new ServiceTimeSeriesExporter(
+      'my-project',
+      clampClient,
+      '',
+      {maxBatchWrite: 0}
+    );
+    await clampExporter.exportAsync(buildSampleResourceMetrics(2), 10_000);
+    t.same(
+      clampClient.requests.map(r => r.timeSeries?.length),
+      [1, 1],
+      'clamps maxBatchWrite <= 0 to 1'
     );
 
     // 2. Mid-batch timeout stops remaining batches and sets backoff.
@@ -960,7 +1001,9 @@ t.test(
     };
     const timeoutExporter = new ServiceTimeSeriesExporter(
       'my-project',
-      slowClient
+      slowClient,
+      '',
+      exporterOpts
     );
     await timeoutExporter.exportAsync(buildSampleResourceMetrics(4), 15);
     t.equal(timeoutCalls, 1, 'stops before second batch after deadline passes');
@@ -985,7 +1028,9 @@ t.test(
     };
     const flakyExporter = new ServiceTimeSeriesExporter(
       'my-project',
-      flakyClient
+      flakyClient,
+      '',
+      exporterOpts
     );
     const singleMetric = buildSampleResourceMetrics(1);
     await flakyExporter.exportAsync(singleMetric, 10_000);
@@ -1008,6 +1053,344 @@ t.test(
     t.ok(
       debugMessages.some(m => m.includes('export recovered')),
       'logs recovery via debugFn'
+    );
+  }
+);
+
+t.test(
+  'SEC-01: refuses export on GCE universe mismatch and credential universe mismatch',
+  async t => {
+    let factoryCalls = 0;
+    const mgrMismatch = new TelemetryManager({
+      metricsAuth: makeTestAuth(),
+      usedDefaultCredentials: true,
+      monitoringClientFactory: () => {
+        factoryCalls += 1;
+        return new FakeMonitoringClient();
+      },
+      metadataFetcher: async path => {
+        if (path === METADATA_ZONE_PATH) {
+          return {statusCode: 200, body: 'projects/123/zones/us-central1-a'};
+        }
+        if (path === METADATA_UNIVERSE_PATH) {
+          return {statusCode: 200, body: 'sovereign.example'};
+        }
+        return undefined;
+      },
+    });
+    await mgrMismatch.ensureInitialized();
+    t.equal(
+      factoryCalls,
+      0,
+      'never constructs Monitoring client on GCE universe mismatch'
+    );
+    t.ok(
+      mgrMismatch.getRecorder('p', 'r', 'i') instanceof NullMetricRecorder,
+      'returns NullMetricRecorder on GCE universe mismatch'
+    );
+    await mgrMismatch.shutdown();
+
+    // GCE metadata 404 on /universe/universe-domain defaults to googleapis.com.
+    let okFactoryCalls = 0;
+    const mgrLegacyGce = new TelemetryManager({
+      metricsAuth: makeTestAuth(),
+      usedDefaultCredentials: false,
+      monitoringClientFactory: () => {
+        okFactoryCalls += 1;
+        return new FakeMonitoringClient();
+      },
+      metadataFetcher: async path => {
+        if (path === METADATA_ZONE_PATH) {
+          return {statusCode: 200, body: 'projects/123/zones/us-central1-a'};
+        }
+        if (path === METADATA_UNIVERSE_PATH) {
+          return {statusCode: 404};
+        }
+        return undefined;
+      },
+    });
+    await mgrLegacyGce.ensureInitialized();
+    t.equal(
+      okFactoryCalls,
+      1,
+      'allows export when GCE universe-domain returns 404 on default universe'
+    );
+    await mgrLegacyGce.shutdown();
+
+    // Credential universe mismatch refuses export before constructing client.
+    let credMismatchFactoryCalls = 0;
+    const mgrCredMismatch = new TelemetryManager({
+      metricsAuth: makeTestAuth('other-universe.example'),
+      usedDefaultCredentials: false,
+      monitoringClientFactory: () => {
+        credMismatchFactoryCalls += 1;
+        return new FakeMonitoringClient();
+      },
+      metadataFetcher: async () => undefined,
+    });
+    await mgrCredMismatch.ensureInitialized();
+    t.equal(
+      credMismatchFactoryCalls,
+      0,
+      'never constructs Monitoring client on credential universe mismatch'
+    );
+    await mgrCredMismatch.shutdown();
+  }
+);
+
+t.test(
+  'SEC-06, SEC-08, SEC-09: strict endpoint checks, log sanitization, region validation, overflow filter, and caps',
+  async t => {
+    // SEC-06: strict HTTPS host validation.
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com:443'),
+      true
+    );
+    t.equal(isDefaultUniverseEndpoint('http://sqladmin.googleapis.com'), false);
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com:8443'),
+      false
+    );
+    t.equal(
+      isDefaultUniverseEndpoint('https://user@sqladmin.googleapis.com'),
+      false
+    );
+    t.equal(
+      isDefaultUniverseEndpoint(
+        'https://evil.example\\@sqladmin.googleapis.com'
+      ),
+      false
+    );
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com\n'),
+      false
+    );
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com '),
+      false
+    );
+
+    // SEC-08: log sanitization and client_region validation.
+    t.equal(
+      sanitizeLogValue('bad\x1b[31mred\x1b[0m\r\nline2\x00end'),
+      'badred line2end'
+    );
+    const sanitizedHint = formatRemediationHint(
+      Object.assign(new Error('API disabled'), {
+        code: grpc.status.PERMISSION_DENIED,
+        statusDetails: [
+          {
+            reason: 'SERVICE_DISABLED',
+            metadata: {containerInfo: 'proj\x1b[31m\r\ninjected'},
+          },
+        ],
+      }),
+      'p1\nforged',
+      'sa\x1b[2J@example.com'
+    );
+    t.notOk(sanitizedHint.includes('\x1b'));
+    t.notOk(sanitizedHint.includes('\n'));
+    t.notOk(sanitizedHint.includes('\r'));
+    t.ok(sanitizedHint.includes('proj injected'));
+
+    t.equal(
+      parseClientRegionFromZone('projects/123/zones/us-central1-a'),
+      'us-central1'
+    );
+    t.equal(
+      parseClientRegionFromZone('projects/123/zones/invalid_region!-a'),
+      UNKNOWN_VALUE
+    );
+    t.equal(
+      parseClientRegionFromZone(`projects/123/zones/${'a'.repeat(70)}-a`),
+      UNKNOWN_VALUE
+    );
+
+    // SEC-09: ipTypeValue bounded cardinality.
+    t.equal(ipTypeValue('UNRECOGNIZED_CUSTOM_TYPE'), UNKNOWN_VALUE);
+
+    // SEC-09: overflow filtering, missing resource_id filtering, and label allowlist.
+    const filterClient = new FakeMonitoringClient();
+    const filterExporter = new ServiceTimeSeriesExporter(
+      'my-project',
+      filterClient
+    );
+    const metrics = buildSampleResourceMetrics(1);
+    const basePoint = metrics.scopeMetrics[0].metrics[0].dataPoints[0];
+    (
+      metrics.scopeMetrics[0].metrics[0].dataPoints as Array<typeof basePoint>
+    ).push(
+      {
+        ...basePoint,
+        attributes: {
+          ...basePoint.attributes,
+          'otel.metric.overflow': true,
+        },
+      },
+      {
+        ...basePoint,
+        attributes: {
+          ...basePoint.attributes,
+          resource_id: '',
+        },
+      }
+    );
+    (basePoint.attributes as Record<string, unknown>)['unexpected_label'] =
+      'drop-me';
+
+    await filterExporter.exportAsync(metrics, 10_000);
+    t.equal(filterClient.requests.length, 1);
+    t.equal(
+      filterClient.requests[0].timeSeries?.length,
+      1,
+      'drops overflow and empty resource_id points'
+    );
+    t.equal(
+      filterClient.requests[0].timeSeries?.[0].metric?.labels?.[
+        'unexpected_label'
+      ],
+      undefined,
+      'strips unknown metric labels not in allowlist'
+    );
+
+    // SEC-09: project provider cap.
+    const capClient = new FakeMonitoringClient();
+    const capMgr = new TelemetryManager({
+      metricsAuth: makeTestAuth(),
+      usedDefaultCredentials: false,
+      monitoringClientFactory: () => capClient,
+      metadataFetcher: async () => undefined,
+    });
+    await capMgr.ensureInitialized();
+    for (let i = 0; i < MAX_PROJECT_PROVIDERS; i++) {
+      const rec = capMgr.getRecorder(`proj-${i}`, 'us-central1', 'inst');
+      t.notOk(rec instanceof NullMetricRecorder);
+    }
+    const overCap = capMgr.getRecorder('proj-over-cap', 'us-central1', 'inst');
+    t.ok(
+      overCap instanceof NullMetricRecorder,
+      'returns NullMetricRecorder once project provider cap is reached'
+    );
+    await capMgr.shutdown();
+  }
+);
+
+t.test(
+  'SEC-07: queryMetadataHttp enforces flavor, status, 4 KiB cap, and timeout over loopback',
+  async t => {
+    const server = http.createServer((req, res) => {
+      if (req.url === '/ok') {
+        res.writeHead(200, {'Metadata-Flavor': 'Google'});
+        res.end('projects/123/zones/us-central1-a\n');
+      } else if (req.url === '/not-found') {
+        res.writeHead(404, {'Metadata-Flavor': 'Google'});
+        res.end('not found');
+      } else if (req.url === '/redirect') {
+        res.writeHead(302, {
+          'Metadata-Flavor': 'Google',
+          Location: 'http://127.0.0.1/ok',
+        });
+        res.end();
+      } else if (req.url === '/no-flavor') {
+        res.writeHead(200);
+        res.end('spoofed');
+      } else if (req.url === '/huge') {
+        res.writeHead(200, {'Metadata-Flavor': 'Google'});
+        res.end('x'.repeat(8192));
+      } else if (req.url === '/slow') {
+        setTimeout(() => {
+          if (!res.destroyed) {
+            res.writeHead(200, {'Metadata-Flavor': 'Google'});
+            res.end('too-late');
+          }
+        }, 250).unref();
+      }
+    });
+    await new Promise<void>(resolve => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    t.teardown(() => {
+      server.close();
+    });
+    const port = (server.address() as AddressInfo).port;
+
+    t.same(await queryMetadataHttp('/ok', 1000, '127.0.0.1', port), {
+      statusCode: 200,
+      body: 'projects/123/zones/us-central1-a',
+    });
+    t.same(await queryMetadataHttp('/not-found', 1000, '127.0.0.1', port), {
+      statusCode: 404,
+    });
+    t.equal(
+      await queryMetadataHttp('/redirect', 1000, '127.0.0.1', port),
+      undefined,
+      'rejects 302 redirect'
+    );
+    t.equal(
+      await queryMetadataHttp('/no-flavor', 1000, '127.0.0.1', port),
+      undefined,
+      'rejects missing Metadata-Flavor header'
+    );
+    t.equal(
+      await queryMetadataHttp('/huge', 1000, '127.0.0.1', port),
+      undefined,
+      'rejects body exceeding 4 KiB cap'
+    );
+    t.equal(
+      await queryMetadataHttp('/slow', 30, '127.0.0.1', port),
+      undefined,
+      'enforces wall-clock timeout'
+    );
+  }
+);
+
+t.test(
+  'createIsolatedMetricsAuth delegates getRequestHeaders and cumulativeInterval advances endTime',
+  async t => {
+    let seenUrl: string | undefined;
+    class HeaderAuthClient extends AuthClient {
+      async getAccessToken() {
+        return {token: 'tok-123', res: null};
+      }
+      async getRequestHeaders(url?: string) {
+        seenUrl = url;
+        return new Headers({Authorization: 'Bearer tok-123'});
+      }
+      async request(): Promise<never> {
+        throw new Error('unexpected');
+      }
+    }
+    const authClient = new HeaderAuthClient();
+    const googleAuth = new GoogleAuth({authClient});
+    const isolated = createIsolatedMetricsAuth(googleAuth);
+
+    // Simulate MetricServiceClient mutating the adapter.
+    isolated.defaultServicePath = 'monitoring.googleapis.com';
+    isolated.useJWTAccessWithScope = true;
+    isolated.defaultScopes = [MONITORING_WRITE_SCOPE];
+
+    const wrappedClient = await isolated.getClient();
+    const headers = await wrappedClient.getRequestHeaders(
+      'https://monitoring.googleapis.com/v3'
+    );
+    t.equal(seenUrl, 'https://monitoring.googleapis.com/v3');
+    t.equal(headers.get('authorization'), 'Bearer tok-123');
+    t.equal(googleAuth.defaultServicePath, undefined);
+    t.equal(googleAuth.useJWTAccessWithScope, undefined);
+    t.equal(googleAuth.defaultScopes, undefined);
+
+    // cumulativeInterval keeps startTime constant and advances endTime by 1ms
+    // (including nanosecond rollover across a second boundary).
+    t.same(cumulativeInterval([1700000000, 500_000], [1700000000, 500_000]), {
+      startTime: {seconds: 1700000000, nanos: 500_000},
+      endTime: {seconds: 1700000000, nanos: 1_500_000},
+    });
+    t.same(
+      cumulativeInterval([1700000000, 999_500_000], [1700000000, 999_500_000]),
+      {
+        startTime: {seconds: 1700000000, nanos: 999_500_000},
+        endTime: {seconds: 1700000001, nanos: 500_000},
+      }
     );
   }
 );

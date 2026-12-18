@@ -14,6 +14,7 @@
 
 import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
+import * as http from 'node:http';
 import {debuglog} from 'node:util';
 import * as grpc from '@grpc/grpc-js';
 import type {MetricServiceClient, protos} from '@google-cloud/monitoring';
@@ -92,6 +93,15 @@ const INSTANCE_IP_TYPE = 'instance_ip_type';
 const CONNECTION_PART = 'connection_part';
 const STATUS = 'status';
 
+const METRIC_LABEL_KEYS = new Set([
+  INSTANCE_AUTH_TYPE,
+  INSTANCE_IP_TYPE,
+  CONNECTION_PART,
+  STATUS,
+]);
+
+const OTEL_OVERFLOW_KEY = 'otel.metric.overflow';
+
 export const UNKNOWN_VALUE = 'unknown';
 export const CONNECT_SUCCESS = 'success';
 export const CONNECT_ERROR = 'error';
@@ -107,6 +117,25 @@ export const STATUS_RESOURCE_EXHAUSTED = 'resource_exhausted';
 export const STATUS_API_CALL_FAILED = 'api_call_failed';
 export const STATUS_UNKNOWN_ERROR = 'unknown_error';
 
+export const DEFAULT_EXPORT_INTERVAL_MS = 60_000;
+export const DEFAULT_EXPORT_TIMEOUT_MS = 10_000;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+export const DEFAULT_CLIENT_INIT_TIMEOUT_MS = 5_000;
+export const DEFAULT_METADATA_TIMEOUT_MS = 2_000;
+export const DEFAULT_PERMANENT_INITIAL_BACKOFF_MS = 10 * 60 * 1000;
+export const DEFAULT_PERMANENT_MAX_BACKOFF_MS = 60 * 60 * 1000;
+export const DEFAULT_TRANSIENT_INITIAL_BACKOFF_MS = 2 * 60 * 1000;
+export const DEFAULT_TRANSIENT_MAX_BACKOFF_MS = 16 * 60 * 1000;
+export const DEFAULT_BACKOFF_JITTER = 0.2;
+export const DEFAULT_MAX_BATCH_WRITE = 200;
+
+export const MAX_PROJECT_PROVIDERS = 32;
+export const MAX_RECORDERS = 1024;
+
+/**
+ * Supported compute platform values for the `compute_platform` monitored
+ * resource label on built-in Cloud Monitoring client metrics.
+ */
 export enum ComputePlatform {
   GCE = 'gce',
   GKE = 'gke',
@@ -125,6 +154,11 @@ const VALID_COMPUTE_PLATFORMS: readonly ComputePlatform[] = [
   ComputePlatform.AI_STUDIO,
 ];
 
+/**
+ * Parses and validates a compute platform string (case-insensitive) into a
+ * {@link ComputePlatform} value. Throws a {@link CloudSQLConnectorError} with
+ * code `EINVALIDOPTION` if the value is not a recognized platform.
+ */
 export function parseComputePlatform(value: string): ComputePlatform {
   const normalized = value.trim().toLowerCase();
   for (const platform of VALID_COMPUTE_PLATFORMS) {
@@ -158,61 +192,15 @@ export const CONNECTION_DURATION_BUCKETS_S = exponentialBuckets(
   50
 );
 
-export interface TelemetryConfig {
-  exportIntervalMs: number;
-  exportTimeoutMs: number;
-  shutdownTimeoutMs: number;
-  metadataTimeoutMs: number;
-  permanentInitialBackoffMs: number;
-  permanentMaxBackoffMs: number;
-  transientInitialBackoffMs: number;
-  transientMaxBackoffMs: number;
-  backoffJitter: number;
-  maxBatchWrite: number;
-  warnFn: (msg: string) => void;
-  debugFn: (msg: string) => void;
-  monitoringClientFactory?: (
-    opts: Record<string, unknown>
-  ) => MonitoringClientLike;
-  metadataFetcher?: (
-    url: string,
-    timeoutMs: number
-  ) => Promise<string | undefined>;
+export interface MetadataResponse {
+  statusCode: number;
+  body?: string;
 }
 
-const TELEMETRY_CONFIG_SYMBOL = Symbol.for(
-  '@google-cloud/cloud-sql-connector.telemetryConfig'
-);
-
-const globalRegistry = globalThis as Record<
-  symbol,
-  TelemetryConfig | undefined
->;
-
-export const telemetryConfig: TelemetryConfig =
-  globalRegistry[TELEMETRY_CONFIG_SYMBOL] ??
-  (globalRegistry[TELEMETRY_CONFIG_SYMBOL] = {
-    exportIntervalMs: 60_000,
-    exportTimeoutMs: 10_000,
-    shutdownTimeoutMs: 3_000,
-    metadataTimeoutMs: 2_000,
-    permanentInitialBackoffMs: 10 * 60 * 1000,
-    permanentMaxBackoffMs: 60 * 60 * 1000,
-    transientInitialBackoffMs: 2 * 60 * 1000,
-    transientMaxBackoffMs: 16 * 60 * 1000,
-    backoffJitter: 0.2,
-    maxBatchWrite: 200,
-    warnFn: (msg: string) => console.warn(msg),
-    debugFn: (msg: string) => debug(msg),
-    monitoringClientFactory: undefined,
-    metadataFetcher: undefined,
-  });
-
-let permanentErrorWarned = false;
-
-export function resetPermanentErrorWarningForTests(): void {
-  permanentErrorWarned = false;
-}
+export type MetadataFetcher = (
+  path: string,
+  timeoutMs: number
+) => Promise<MetadataResponse | undefined>;
 
 export interface MonitoringClientLike {
   initialize?: () => Promise<unknown>;
@@ -223,15 +211,58 @@ export interface MonitoringClientLike {
   close(): Promise<void> | void;
 }
 
+export type MonitoringClientFactory = (
+  opts: Record<string, unknown>
+) => MonitoringClientLike;
+
+let permanentErrorWarned = false;
+
+export function resetPermanentErrorWarningForTests(): void {
+  permanentErrorWarned = false;
+}
+
+/* eslint-disable no-control-regex */
+const ANSI_ESCAPE_RE =
+  /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+const UNSAFE_ENDPOINT_RE = /[\s\\\x00-\x1f\x7f]/;
+/* eslint-enable no-control-regex */
+
+export function sanitizeLogValue(value: string): string {
+  return value
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(CONTROL_CHARS_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const STRICT_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
+
 export function isDefaultUniverseEndpoint(endpoint?: string): boolean {
   if (!endpoint) {
     return true;
   }
+  if (UNSAFE_ENDPOINT_RE.test(endpoint)) {
+    return false;
+  }
   try {
-    const parsed = new URL(
-      endpoint.includes('://') ? endpoint : `https://${endpoint}`
-    );
+    const hasScheme = endpoint.includes('://');
+    const parsed = new URL(hasScheme ? endpoint : `https://${endpoint}`);
+    if (parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (parsed.username !== '' || parsed.password !== '') {
+      return false;
+    }
+    if (parsed.port !== '' && parsed.port !== '443') {
+      return false;
+    }
     const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
+    if (!STRICT_HOST_RE.test(host)) {
+      return false;
+    }
     return (
       host === DEFAULT_UNIVERSE_DOMAIN ||
       host.endsWith(`.${DEFAULT_UNIVERSE_DOMAIN}`)
@@ -265,7 +296,7 @@ export function ipTypeValue(ipType?: IpAddressTypes | string): string {
   if (upper === 'SQL_DATA' || upper === 'SQLDATA') {
     return 'sql_data';
   }
-  return upper.toLowerCase();
+  return UNKNOWN_VALUE;
 }
 
 export function detectDatabaseEngineType(dbVersion?: string): string {
@@ -284,73 +315,172 @@ export function detectDatabaseEngineType(dbVersion?: string): string {
   return UNKNOWN_VALUE;
 }
 
-const METADATA_ZONE_URL =
-  'http://metadata.google.internal/computeMetadata/v1/instance/zone';
-const METADATA_EMAIL_URL =
-  'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email';
+export const METADATA_HOST = '169.254.169.254';
+export const METADATA_PORT = 80;
+export const METADATA_ZONE_PATH = '/computeMetadata/v1/instance/zone';
+export const METADATA_EMAIL_PATH =
+  '/computeMetadata/v1/instance/service-accounts/default/email';
+export const METADATA_UNIVERSE_PATH =
+  '/computeMetadata/v1/universe/universe-domain';
 const MAX_METADATA_BODY_BYTES = 4096;
 
-async function queryMetadata(url: string): Promise<string | undefined> {
-  if (telemetryConfig.metadataFetcher) {
-    return telemetryConfig.metadataFetcher(
-      url,
-      telemetryConfig.metadataTimeoutMs
-    );
-  }
-  try {
-    const resp = await fetch(url, {
-      headers: {'Metadata-Flavor': 'Google'},
-      redirect: 'error',
-      signal: AbortSignal.timeout(telemetryConfig.metadataTimeoutMs),
-    });
-    if (!resp.ok || resp.headers.get('metadata-flavor') !== 'Google') {
-      void resp.body?.cancel();
-      return undefined;
-    }
-    const reader = resp.body?.getReader();
-    if (!reader) {
-      const text = await resp.text();
-      if (Buffer.byteLength(text, 'utf8') > MAX_METADATA_BODY_BYTES) {
-        return undefined;
+/**
+ * Queries the GCE metadata server directly over the link-local IP literal
+ * using `node:http` with `agent: false` so HTTP proxy env vars and global
+ * fetch/undici dispatchers cannot intercept metadata probes.
+ */
+export function queryMetadataHttp(
+  path: string,
+  timeoutMs: number,
+  host = METADATA_HOST,
+  port = METADATA_PORT
+): Promise<MetadataResponse | undefined> {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (result: MetadataResponse | undefined) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(deadlineTimer);
+        resolve(result);
       }
-      return text.trim();
-    }
-    const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
-    for (;;) {
-      const {done, value} = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > MAX_METADATA_BODY_BYTES) {
-          await reader.cancel();
-          return undefined;
+    };
+
+    const req = http.request(
+      {
+        host,
+        port,
+        path,
+        method: 'GET',
+        agent: false,
+        headers: {'Metadata-Flavor': 'Google'},
+      },
+      res => {
+        const statusCode = res.statusCode ?? 0;
+        const flavor = res.headers['metadata-flavor'];
+        const hasGoogleFlavor =
+          flavor === 'Google' ||
+          (Array.isArray(flavor) && flavor.includes('Google'));
+        if (!hasGoogleFlavor) {
+          res.destroy();
+          finish(undefined);
+          return;
         }
-        chunks.push(value);
+        if (statusCode === 404) {
+          res.resume();
+          res.destroy();
+          finish({statusCode: 404});
+          return;
+        }
+        if (statusCode !== 200) {
+          res.destroy();
+          finish(undefined);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.byteLength;
+          if (totalBytes > MAX_METADATA_BODY_BYTES) {
+            res.destroy();
+            req.destroy();
+            finish(undefined);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          finish({
+            statusCode: 200,
+            body: Buffer.concat(chunks).toString('utf8').trim(),
+          });
+        });
+        res.on('error', () => {
+          finish(undefined);
+        });
       }
-    }
-    return Buffer.concat(chunks).toString('utf8').trim();
-  } catch {
-    // Off-GCP or metadata unreachable.
-  }
-  return undefined;
+    );
+
+    const deadlineTimer = setTimeout(
+      () => {
+        req.destroy();
+        finish(undefined);
+      },
+      Math.max(1, timeoutMs)
+    );
+    deadlineTimer.unref();
+
+    req.on('error', () => {
+      finish(undefined);
+    });
+    req.end();
+  });
 }
+
+interface CachedGceMetadata {
+  onGce: boolean;
+  zoneText?: string;
+  universeDomain?: string;
+  emailPromise?: Promise<string>;
+}
+
+let processGceMetadataCache: Promise<CachedGceMetadata> | undefined;
+
+export function resetMetadataCacheForTests(): void {
+  processGceMetadataCache = undefined;
+}
+
+async function probeGceMetadata(
+  fetcher: MetadataFetcher,
+  timeoutMs: number
+): Promise<CachedGceMetadata> {
+  const zoneResp = await fetcher(METADATA_ZONE_PATH, timeoutMs);
+  if (!zoneResp || zoneResp.statusCode !== 200 || !zoneResp.body) {
+    return {onGce: false};
+  }
+  const universeResp = await fetcher(METADATA_UNIVERSE_PATH, timeoutMs);
+  let universeDomain: string | undefined;
+  if (universeResp?.statusCode === 200 && universeResp.body) {
+    universeDomain = universeResp.body.trim().toLowerCase();
+  } else if (universeResp?.statusCode === 404) {
+    // Older GCE metadata servers without the universe-domain endpoint run in
+    // the default googleapis.com universe.
+    universeDomain = DEFAULT_UNIVERSE_DOMAIN;
+  }
+  return {
+    onGce: true,
+    zoneText: zoneResp.body,
+    universeDomain,
+  };
+}
+
+function getGceMetadata(
+  customFetcher: MetadataFetcher | undefined,
+  timeoutMs: number
+): Promise<CachedGceMetadata> {
+  if (customFetcher) {
+    return probeGceMetadata(customFetcher, timeoutMs);
+  }
+  if (!processGceMetadataCache) {
+    processGceMetadataCache = probeGceMetadata(queryMetadataHttp, timeoutMs);
+  }
+  return processGceMetadataCache;
+}
+
+const CLIENT_REGION_RE = /^[a-z][a-z0-9-]{0,62}$/;
 
 export function parseClientRegionFromZone(zoneText?: string): string {
   if (!zoneText) {
     return UNKNOWN_VALUE;
   }
-  const zone = zoneText.split('/').pop() || '';
+  const zone = zoneText.trim().split('/').pop() || '';
   if (!zone) {
     return UNKNOWN_VALUE;
   }
   const lastDash = zone.lastIndexOf('-');
-  if (lastDash > 0) {
-    return zone.slice(0, lastDash).toLowerCase();
-  }
-  return zone.toLowerCase();
+  const candidate = (
+    lastDash > 0 ? zone.slice(0, lastDash) : zone
+  ).toLowerCase();
+  return CLIENT_REGION_RE.test(candidate) ? candidate : UNKNOWN_VALUE;
 }
 
 export function detectComputePlatformFromEnv(onGce: boolean): string {
@@ -374,7 +504,9 @@ export function detectComputePlatformFromEnv(onGce: boolean): string {
 
 async function detectPrincipal(
   usedDefaultCredentials: boolean,
-  onGce: boolean
+  gceMetadata: CachedGceMetadata,
+  fetcher: MetadataFetcher,
+  timeoutMs: number
 ): Promise<string> {
   if (!usedDefaultCredentials) {
     return '';
@@ -387,17 +519,23 @@ async function detectPrincipal(
         client_email?: unknown;
       };
       if (typeof parsed.client_email === 'string' && parsed.client_email) {
-        return parsed.client_email;
+        return sanitizeLogValue(parsed.client_email);
       }
       return '';
     }
-    if (!onGce) {
+    if (!gceMetadata.onGce) {
       return '';
     }
-    const email = await queryMetadata(METADATA_EMAIL_URL);
-    if (email) {
-      return email;
+    if (!gceMetadata.emailPromise) {
+      gceMetadata.emailPromise = fetcher(METADATA_EMAIL_PATH, timeoutMs).then(
+        resp =>
+          resp && resp.statusCode === 200 && resp.body
+            ? sanitizeLogValue(resp.body)
+            : '',
+        () => ''
+      );
     }
+    return await gceMetadata.emailPromise;
   } catch {
     // Best effort only.
   }
@@ -703,14 +841,24 @@ function extractBilledProject(err: unknown, fallbackProjectId: string): string {
   if (meta) {
     const containerInfo = meta['containerInfo'];
     if (typeof containerInfo === 'string' && containerInfo.trim()) {
-      return containerInfo.trim().replace(/^projects\//, '');
+      const cleaned = sanitizeLogValue(
+        containerInfo.trim().replace(/^projects\//, '')
+      );
+      if (cleaned) {
+        return cleaned;
+      }
     }
     const consumer = meta['consumer'];
     if (typeof consumer === 'string' && consumer.trim()) {
-      return consumer.trim().replace(/^projects\//, '');
+      const cleaned = sanitizeLogValue(
+        consumer.trim().replace(/^projects\//, '')
+      );
+      if (cleaned) {
+        return cleaned;
+      }
     }
   }
-  return fallbackProjectId;
+  return sanitizeLogValue(fallbackProjectId);
 }
 
 function isInsufficientScopeError(err: unknown): boolean {
@@ -748,26 +896,30 @@ export function formatRemediationHint(
   projectId: string,
   principal: string
 ): string {
-  const who = principal
-    ? `principal ${principal}`
+  const safeProjectId = sanitizeLogValue(projectId);
+  const safePrincipal = sanitizeLogValue(principal);
+  const who = safePrincipal
+    ? `principal ${safePrincipal}`
     : 'the identity used by the connector';
   let hint: string;
   if (isInsufficientScopeError(err)) {
     hint = `To fix, include the ${MONITORING_WRITE_SCOPE} (or cloud-platform) scope in the auth client passed to the connector, for ${who}.`;
   } else if (isServiceDisabledError(err)) {
-    const billedProject = extractBilledProject(err, projectId);
+    const billedProject = extractBilledProject(err, safeProjectId);
     hint = `To fix, enable the Cloud Monitoring API (monitoring.googleapis.com) on project ${billedProject}.`;
   } else if (isUniverseDomainError(err)) {
     hint =
       'To fix, make sure the credentials passed to the connector belong to the same universe domain as the Connector (see universeDomain).';
   } else {
-    hint = `To fix, grant roles/monitoring.metricWriter on project ${projectId} to ${who}.`;
+    hint = `To fix, grant roles/monitoring.metricWriter on project ${safeProjectId} to ${who}.`;
   }
-  return `${hint} To turn built-in metrics off, pass enableBuiltInMetrics: false to new Connector().`;
+  return sanitizeLogValue(
+    `${hint} To turn built-in metrics off, pass enableBuiltInMetrics: false to new Connector().`
+  );
 }
 
 function singleLine(err: unknown): string {
-  return errorMessageText(err).replace(/\s+/g, ' ').trim();
+  return sanitizeLogValue(errorMessageText(err));
 }
 
 function nextBackoff(prev: number, initial: number, max: number): number {
@@ -777,8 +929,8 @@ function nextBackoff(prev: number, initial: number, max: number): number {
   return Math.min(2 * prev, max);
 }
 
-function jitter(ms: number): number {
-  const factor = 1 + telemetryConfig.backoffJitter * (2 * Math.random() - 1);
+function jitter(ms: number, jitterRatio: number): number {
+  const factor = 1 + jitterRatio * (2 * Math.random() - 1);
   return Math.max(0, Math.floor(ms * factor));
 }
 
@@ -791,7 +943,7 @@ function hrTimeToTimestamp(
   };
 }
 
-function cumulativeInterval(
+export function cumulativeInterval(
   startTime: [number, number],
   endTime: [number, number]
 ): protos.google.monitoring.v3.ITimeInterval {
@@ -815,29 +967,73 @@ function cumulativeInterval(
   };
 }
 
+export interface ServiceTimeSeriesExporterOptions {
+  exportTimeoutMs?: number;
+  permanentInitialBackoffMs?: number;
+  permanentMaxBackoffMs?: number;
+  transientInitialBackoffMs?: number;
+  transientMaxBackoffMs?: number;
+  backoffJitter?: number;
+  maxBatchWrite?: number;
+  warnFn?: (msg: string) => void;
+  debugFn?: (msg: string) => void;
+}
+
 export class ServiceTimeSeriesExporter implements PushMetricExporter {
   private readonly projectId: string;
+  private readonly safeProjectId: string;
   private readonly projectName: string;
   private readonly client: MonitoringClientLike;
   private readonly principal: string;
+  private readonly exportTimeoutMs: number;
+  private readonly permanentInitialBackoffMs: number;
+  private readonly permanentMaxBackoffMs: number;
+  private readonly transientInitialBackoffMs: number;
+  private readonly transientMaxBackoffMs: number;
+  private readonly backoffJitter: number;
+  private readonly maxBatchWrite: number;
+  private readonly warnFn: (msg: string) => void;
+  private readonly debugFn: (msg: string) => void;
   private exportedOnce = false;
   private lastErr = '';
   private backoffMs = 0;
   private permanent = false;
   private suspendedUntil = 0;
 
-  constructor(projectId: string, client: MonitoringClientLike, principal = '') {
+  constructor(
+    projectId: string,
+    client: MonitoringClientLike,
+    principal = '',
+    opts: ServiceTimeSeriesExporterOptions = {}
+  ) {
     this.projectId = projectId;
+    this.safeProjectId = sanitizeLogValue(projectId);
     this.projectName = `projects/${projectId}`;
     this.client = client;
-    this.principal = principal;
+    this.principal = sanitizeLogValue(principal);
+    this.exportTimeoutMs = opts.exportTimeoutMs ?? DEFAULT_EXPORT_TIMEOUT_MS;
+    this.permanentInitialBackoffMs =
+      opts.permanentInitialBackoffMs ?? DEFAULT_PERMANENT_INITIAL_BACKOFF_MS;
+    this.permanentMaxBackoffMs =
+      opts.permanentMaxBackoffMs ?? DEFAULT_PERMANENT_MAX_BACKOFF_MS;
+    this.transientInitialBackoffMs =
+      opts.transientInitialBackoffMs ?? DEFAULT_TRANSIENT_INITIAL_BACKOFF_MS;
+    this.transientMaxBackoffMs =
+      opts.transientMaxBackoffMs ?? DEFAULT_TRANSIENT_MAX_BACKOFF_MS;
+    this.backoffJitter = opts.backoffJitter ?? DEFAULT_BACKOFF_JITTER;
+    this.maxBatchWrite = Math.max(
+      1,
+      Math.floor(opts.maxBatchWrite ?? DEFAULT_MAX_BATCH_WRITE)
+    );
+    this.warnFn = opts.warnFn ?? ((msg: string) => console.warn(msg));
+    this.debugFn = opts.debugFn ?? ((msg: string) => debug(msg));
   }
 
   export(
     metrics: ResourceMetrics,
     resultCallback: (result: {code: number}) => void
   ): void {
-    this.exportAsync(metrics, telemetryConfig.exportTimeoutMs)
+    this.exportAsync(metrics, this.exportTimeoutMs)
       .then(() => resultCallback({code: 0}))
       .catch(() => resultCallback({code: 0}));
   }
@@ -855,7 +1051,7 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
     }
     const deadline = Date.now() + Math.max(0, timeoutMs);
     try {
-      for (let i = 0; i < series.length; i += telemetryConfig.maxBatchWrite) {
+      for (let i = 0; i < series.length; i += this.maxBatchWrite) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
           throw new Error(
@@ -865,7 +1061,7 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
         await this.client.createServiceTimeSeries(
           {
             name: this.projectName,
-            timeSeries: series.slice(i, i + telemetryConfig.maxBatchWrite),
+            timeSeries: series.slice(i, i + this.maxBatchWrite),
           },
           {timeout: remaining}
         );
@@ -878,15 +1074,13 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
 
   private handleSuccess(): void {
     if (!this.exportedOnce) {
-      telemetryConfig.debugFn(
-        `[${this.projectId}] built-in metrics: first export succeeded`
+      this.debugFn(
+        `[${this.safeProjectId}] built-in metrics: first export succeeded`
       );
       this.exportedOnce = true;
     }
     if (this.lastErr) {
-      telemetryConfig.debugFn(
-        `[${this.projectId}] built-in metrics export recovered`
-      );
+      this.debugFn(`[${this.safeProjectId}] built-in metrics export recovered`);
       this.lastErr = '';
     }
     this.backoffMs = 0;
@@ -896,11 +1090,10 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
     if (isCanceledExport(err)) {
       return;
     }
+    const safeErr = singleLine(err);
     if (isWriteTooFrequentError(err)) {
-      telemetryConfig.debugFn(
-        `[${this.projectId}] built-in metrics final flush dropped by Monitoring API (30s minimum write interval): ${singleLine(
-          err
-        )}`
+      this.debugFn(
+        `[${this.safeProjectId}] built-in metrics final flush dropped by Monitoring API (30s minimum write interval): ${safeErr}`
       );
       return;
     }
@@ -910,41 +1103,43 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
       extractGrpcCode(err) === grpc.status.DEADLINE_EXCEEDED;
     const permanent = !timedOut && isPermanentExportError(err);
     const initial = permanent
-      ? telemetryConfig.permanentInitialBackoffMs
-      : telemetryConfig.transientInitialBackoffMs;
+      ? this.permanentInitialBackoffMs
+      : this.transientInitialBackoffMs;
     const maxBackoff = permanent
-      ? telemetryConfig.permanentMaxBackoffMs
-      : telemetryConfig.transientMaxBackoffMs;
+      ? this.permanentMaxBackoffMs
+      : this.transientMaxBackoffMs;
 
     if (this.permanent !== permanent) {
       this.backoffMs = 0;
       this.permanent = permanent;
     }
     this.backoffMs = nextBackoff(this.backoffMs, initial, maxBackoff);
-    this.suspendedUntil = Date.now() + jitter(this.backoffMs);
+    this.suspendedUntil =
+      Date.now() + jitter(this.backoffMs, this.backoffJitter);
 
     const hint = formatRemediationHint(err, this.projectId, this.principal);
     if (permanent && !permanentErrorWarned) {
       permanentErrorWarned = true;
-      telemetryConfig.warnFn(
-        `@google-cloud/cloud-sql-connector: built-in metrics export failed for project ${
-          this.projectId
-        }: ${singleLine(err)}. ${hint} Retries back off exponentially up to ${Math.round(
-          telemetryConfig.permanentMaxBackoffMs / 1000
-        )}s; further failures are reported via debug logging only.`
+      this.warnFn(
+        sanitizeLogValue(
+          `@google-cloud/cloud-sql-connector: built-in metrics export failed for project ${
+            this.safeProjectId
+          }: ${safeErr}. ${hint} Retries back off exponentially up to ${Math.round(
+            this.permanentMaxBackoffMs / 1000
+          )}s; further failures are reported via debug logging only.`
+        )
       );
     }
 
-    const msg = errorMessageText(err);
-    if (msg !== this.lastErr) {
-      this.lastErr = msg;
+    if (safeErr !== this.lastErr) {
+      this.lastErr = safeErr;
       if (permanent) {
-        telemetryConfig.debugFn(
-          `[${this.projectId}] built-in metrics export failed, suspending export (backoff ${this.backoffMs}ms, max ${maxBackoff}ms): ${msg}. ${hint}`
+        this.debugFn(
+          `[${this.safeProjectId}] built-in metrics export failed, suspending export (backoff ${this.backoffMs}ms, max ${maxBackoff}ms): ${safeErr}. ${hint}`
         );
       } else {
-        telemetryConfig.debugFn(
-          `[${this.projectId}] built-in metrics export failed, retrying with backoff (${this.backoffMs}ms, max ${maxBackoff}ms): ${msg}`
+        this.debugFn(
+          `[${this.safeProjectId}] built-in metrics export failed, retrying with backoff (${this.backoffMs}ms, max ${maxBackoff}ms): ${safeErr}`
         );
       }
     }
@@ -971,7 +1166,11 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
             ? METRIC_KIND_CUMULATIVE
             : METRIC_KIND_GAUGE;
           for (const dp of metricData.dataPoints) {
-            const {metricLabels, resourceLabels} = splitLabels(dp.attributes);
+            const labels = splitLabels(dp.attributes);
+            if (!labels) {
+              continue;
+            }
+            const {metricLabels, resourceLabels} = labels;
             const interval: protos.google.monitoring.v3.ITimeInterval =
               isCumulative
                 ? cumulativeInterval(dp.startTime, dp.endTime)
@@ -991,7 +1190,11 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
         } else if (metricData.dataPointType === DataPointType.HISTOGRAM) {
           const metricKind = METRIC_KIND_CUMULATIVE;
           for (const dp of metricData.dataPoints) {
-            const {metricLabels, resourceLabels} = splitLabels(dp.attributes);
+            const labels = splitLabels(dp.attributes);
+            if (!labels) {
+              continue;
+            }
+            const {metricLabels, resourceLabels} = labels;
             const count = dp.value.count;
             const sum = dp.value.sum ?? 0;
             const mean = count > 0 ? sum / count : 0;
@@ -1038,19 +1241,27 @@ export class ServiceTimeSeriesExporter implements PushMetricExporter {
   }
 }
 
-function splitLabels(attributes: Record<string, unknown>): {
-  metricLabels: Record<string, string>;
-  resourceLabels: Record<string, string>;
-} {
+function splitLabels(attributes: Record<string, unknown>):
+  | {
+      metricLabels: Record<string, string>;
+      resourceLabels: Record<string, string>;
+    }
+  | undefined {
+  if (OTEL_OVERFLOW_KEY in attributes) {
+    return undefined;
+  }
   const metricLabels: Record<string, string> = {};
   const resourceLabels: Record<string, string> = {};
   for (const [k, v] of Object.entries(attributes)) {
     const strVal = v === undefined || v === null ? '' : String(v);
     if (RESOURCE_LABEL_KEYS.has(k)) {
       resourceLabels[k] = strVal;
-    } else {
+    } else if (METRIC_LABEL_KEYS.has(k)) {
       metricLabels[k] = strVal;
     }
+  }
+  if (!resourceLabels[RESOURCE_ID]) {
+    return undefined;
   }
   return {metricLabels, resourceLabels};
 }
@@ -1078,18 +1289,59 @@ async function awaitWithTimeout(
   }
 }
 
+function runWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => {
+        reject(new Error(timeoutMessage));
+      },
+      Math.max(1, timeoutMs)
+    );
+    timer.unref();
+    promise.then(
+      value => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      err => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 class UnrefPeriodicMetricReader extends MetricReader {
   private readonly exporter: ServiceTimeSeriesExporter;
+  private readonly exportTimeoutMs: number;
+  private readonly shutdownTimeoutMs: number;
+  private readonly debugFn: (msg: string) => void;
   private timer?: ReturnType<typeof setInterval>;
   private inFlight?: Promise<void>;
   private shutDown = false;
 
-  constructor(exporter: ServiceTimeSeriesExporter, intervalMs: number) {
+  constructor(
+    exporter: ServiceTimeSeriesExporter,
+    intervalMs: number,
+    opts: {
+      exportTimeoutMs?: number;
+      shutdownTimeoutMs?: number;
+      debugFn?: (msg: string) => void;
+    } = {}
+  ) {
     super();
     this.exporter = exporter;
+    this.exportTimeoutMs = opts.exportTimeoutMs ?? DEFAULT_EXPORT_TIMEOUT_MS;
+    this.shutdownTimeoutMs =
+      opts.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    this.debugFn = opts.debugFn ?? ((msg: string) => debug(msg));
     this.timer = setInterval(() => {
       if (!this.inFlight && !this.shutDown) {
-        void this.runExport(telemetryConfig.exportTimeoutMs);
+        void this.runExport(this.exportTimeoutMs);
       }
     }, intervalMs);
     this.timer.unref();
@@ -1110,9 +1362,7 @@ class UnrefPeriodicMetricReader extends MetricReader {
       const {resourceMetrics} = await this.collect();
       await this.exporter.exportAsync(resourceMetrics, timeoutMs);
     } catch (err) {
-      telemetryConfig.debugFn(
-        `Built-in metrics collection failed: ${singleLine(err)}`
-      );
+      this.debugFn(`Built-in metrics collection failed: ${singleLine(err)}`);
     }
   }
 
@@ -1129,7 +1379,7 @@ class UnrefPeriodicMetricReader extends MetricReader {
   }
 
   protected async onForceFlush(): Promise<void> {
-    await this.drainAndExport(telemetryConfig.exportTimeoutMs);
+    await this.drainAndExport(this.exportTimeoutMs);
   }
 
   protected async onShutdown(): Promise<void> {
@@ -1141,7 +1391,7 @@ class UnrefPeriodicMetricReader extends MetricReader {
       clearInterval(this.timer);
       this.timer = undefined;
     }
-    await this.drainAndExport(telemetryConfig.shutdownTimeoutMs);
+    await this.drainAndExport(this.shutdownTimeoutMs);
   }
 }
 
@@ -1174,6 +1424,7 @@ interface Instruments {
 class InstanceMetricRecorder implements MetricRecorder {
   private readonly instruments: Instruments;
   private readonly resourceLabels: Readonly<Record<string, string>>;
+  private readonly debugFn: (msg: string) => void;
   private errorLogged = false;
 
   constructor(
@@ -1186,9 +1437,11 @@ class InstanceMetricRecorder implements MetricRecorder {
     clientRegion: string,
     computePlatform: string,
     connectorVersion: string,
-    databaseEngineType: string
+    databaseEngineType: string,
+    debugFn: (msg: string) => void
   ) {
     this.instruments = instruments;
+    this.debugFn = debugFn;
     this.resourceLabels = Object.freeze({
       [RESOURCE_CONTAINER]: projectId,
       [RESOURCE_ID]: `${projectId}:${instanceId}`,
@@ -1209,9 +1462,7 @@ class InstanceMetricRecorder implements MetricRecorder {
     } catch (err) {
       if (!this.errorLogged) {
         this.errorLogged = true;
-        telemetryConfig.debugFn(
-          `Built-in metrics error in ${op}: ${singleLine(err)}`
-        );
+        this.debugFn(`Built-in metrics error in ${op}: ${singleLine(err)}`);
       }
     }
   }
@@ -1280,6 +1531,19 @@ class InstanceMetricRecorder implements MetricRecorder {
   }
 }
 
+export interface TelemetryProviderOptions extends ServiceTimeSeriesExporterOptions {
+  projectId: string;
+  clientUid: string;
+  applicationName: string;
+  clientRegion: string;
+  computePlatform: string;
+  connectorVersion: string;
+  monitoringClient: MonitoringClientLike;
+  principal?: string;
+  exportIntervalMs?: number;
+  shutdownTimeoutMs?: number;
+}
+
 export class TelemetryProvider {
   private readonly provider: MeterProvider;
   private readonly instruments: Instruments;
@@ -1288,33 +1552,41 @@ export class TelemetryProvider {
   private readonly clientRegion: string;
   private readonly computePlatform: string;
   private readonly connectorVersion: string;
+  private readonly debugFn: (msg: string) => void;
   private shutDown = false;
 
-  constructor(opts: {
-    projectId: string;
-    clientUid: string;
-    applicationName: string;
-    clientRegion: string;
-    computePlatform: string;
-    connectorVersion: string;
-    monitoringClient: MonitoringClientLike;
-    principal?: string;
-    exportIntervalMs?: number;
-  }) {
+  constructor(opts: TelemetryProviderOptions) {
     this.clientUid = opts.clientUid;
     this.applicationName = opts.applicationName;
     this.clientRegion = opts.clientRegion;
     this.computePlatform = opts.computePlatform;
     this.connectorVersion = opts.connectorVersion;
+    this.debugFn = opts.debugFn ?? ((msg: string) => debug(msg));
 
     const exporter = new ServiceTimeSeriesExporter(
       opts.projectId,
       opts.monitoringClient,
-      opts.principal
+      opts.principal,
+      {
+        exportTimeoutMs: opts.exportTimeoutMs,
+        permanentInitialBackoffMs: opts.permanentInitialBackoffMs,
+        permanentMaxBackoffMs: opts.permanentMaxBackoffMs,
+        transientInitialBackoffMs: opts.transientInitialBackoffMs,
+        transientMaxBackoffMs: opts.transientMaxBackoffMs,
+        backoffJitter: opts.backoffJitter,
+        maxBatchWrite: opts.maxBatchWrite,
+        warnFn: opts.warnFn,
+        debugFn: this.debugFn,
+      }
     );
     const reader = new UnrefPeriodicMetricReader(
       exporter,
-      opts.exportIntervalMs ?? telemetryConfig.exportIntervalMs
+      opts.exportIntervalMs ?? DEFAULT_EXPORT_INTERVAL_MS,
+      {
+        exportTimeoutMs: opts.exportTimeoutMs,
+        shutdownTimeoutMs: opts.shutdownTimeoutMs,
+        debugFn: this.debugFn,
+      }
     );
 
     // Explicitly construct an isolated resource so OTEL_SERVICE_NAME and
@@ -1387,7 +1659,8 @@ export class TelemetryProvider {
       this.clientRegion,
       this.computePlatform,
       this.connectorVersion,
-      databaseEngineType
+      databaseEngineType,
+      this.debugFn
     );
   }
 
@@ -1399,47 +1672,65 @@ export class TelemetryProvider {
     try {
       await this.provider.shutdown();
     } catch (err) {
-      telemetryConfig.debugFn(
+      this.debugFn(
         `Built-in metrics provider shutdown failed: ${singleLine(err)}`
       );
     }
   }
 }
 
-export interface TelemetryManagerOptions {
-  enableBuiltInMetrics?: boolean;
-  applicationName?: string;
-  computePlatform?: ComputePlatform | string;
-  universeDomain?: string;
-  sqlAdminAPIEndpoint?: string;
-  userAgent?: string;
-  metricsAuth: GoogleAuth<AuthClient>;
-  usedDefaultCredentials: boolean;
+export interface IsolatedMetricsAuthClient {
+  getRequestHeaders: (url?: string) => Promise<Headers>;
+}
+
+export interface IsolatedMetricsAuth {
+  defaultServicePath?: string;
+  defaultScopes?: string | string[];
+  useJWTAccessWithScope?: boolean;
+  getUniverseDomain: () => Promise<string>;
+  getProjectId: () => Promise<string>;
+  getClient: () => Promise<IsolatedMetricsAuthClient>;
 }
 
 // Wraps a caller-supplied GoogleAuth so MetricServiceClient's constructor
 // writes defaultServicePath, defaultScopes, and useJWTAccessWithScope onto
 // this adapter rather than mutating the caller's GoogleAuth or AuthClient.
-function createIsolatedMetricsAuth(
+export function createIsolatedMetricsAuth(
   auth: GoogleAuth<AuthClient>
-): Record<string, unknown> {
+): IsolatedMetricsAuth {
   return {
-    defaultServicePath: undefined as string | undefined,
-    defaultScopes: undefined as string | string[] | undefined,
-    useJWTAccessWithScope: undefined as boolean | undefined,
+    defaultServicePath: undefined,
+    defaultScopes: undefined,
+    useJWTAccessWithScope: undefined,
     getUniverseDomain: () => auth.getUniverseDomain(),
     getProjectId: () => auth.getProjectId(),
     getClient: async () => {
       const client = await auth.getClient();
       const proto = Object.getPrototypeOf(client) as object | null;
-      const wrapper = Object.create(proto) as {
-        getRequestHeaders: (url?: string) => Promise<Headers>;
-      };
+      const wrapper = Object.create(proto) as IsolatedMetricsAuthClient;
       wrapper.getRequestHeaders = (url?: string) =>
         client.getRequestHeaders(url);
       return wrapper;
     },
   };
+}
+
+export interface TelemetryManagerOptions extends ServiceTimeSeriesExporterOptions {
+  enableBuiltInMetrics?: boolean;
+  applicationName?: string;
+  computePlatform?: ComputePlatform | string;
+  universeDomain?: string;
+  sqlAdminAPIEndpoint?: string;
+  sqlDataEndpoint?: string;
+  userAgent?: string;
+  metricsAuth: GoogleAuth<AuthClient>;
+  usedDefaultCredentials: boolean;
+  exportIntervalMs?: number;
+  shutdownTimeoutMs?: number;
+  clientInitTimeoutMs?: number;
+  metadataTimeoutMs?: number;
+  monitoringClientFactory?: MonitoringClientFactory;
+  metadataFetcher?: MetadataFetcher;
 }
 
 interface CachedRecorder {
@@ -1453,9 +1744,19 @@ export class TelemetryManager {
   public readonly applicationName: string;
   public readonly configuredComputePlatform?: ComputePlatform;
   private readonly effectiveUniverseDomain: string;
+  private readonly hasCustomNonDefaultEndpoint: boolean;
   private readonly userAgent?: string;
   private readonly metricsAuth: GoogleAuth<AuthClient>;
   private readonly usedDefaultCredentials: boolean;
+  private readonly exportIntervalMs: number;
+  private readonly exportTimeoutMs: number;
+  private readonly shutdownTimeoutMs: number;
+  private readonly clientInitTimeoutMs: number;
+  private readonly metadataTimeoutMs: number;
+  private readonly exporterOptions: ServiceTimeSeriesExporterOptions;
+  private readonly debugFn: (msg: string) => void;
+  private readonly monitoringClientFactory?: MonitoringClientFactory;
+  private readonly metadataFetcher?: MetadataFetcher;
   private readonly providers = new Map<string, TelemetryProvider>();
   private readonly recorders = new Map<string, CachedRecorder>();
   private monitoringClient?: MonitoringClientLike;
@@ -1463,6 +1764,7 @@ export class TelemetryManager {
   private shutdownPromise?: Promise<void>;
   private initialized = false;
   private closed = false;
+  private capWarningLogged = false;
   private clientUid = '';
   private clientRegion = UNKNOWN_VALUE;
   private computePlatform = UNKNOWN_VALUE;
@@ -1475,28 +1777,71 @@ export class TelemetryManager {
       );
     }
     this.applicationName = opts.applicationName ?? '';
-    this.effectiveUniverseDomain =
+    this.effectiveUniverseDomain = (
       opts.universeDomain ||
       process.env.GOOGLE_CLOUD_UNIVERSE_DOMAIN ||
-      DEFAULT_UNIVERSE_DOMAIN;
+      DEFAULT_UNIVERSE_DOMAIN
+    ).trim();
     this.userAgent = opts.userAgent;
     this.metricsAuth = opts.metricsAuth;
     this.usedDefaultCredentials = opts.usedDefaultCredentials;
+    this.exportIntervalMs = opts.exportIntervalMs ?? DEFAULT_EXPORT_INTERVAL_MS;
+    this.exportTimeoutMs = opts.exportTimeoutMs ?? DEFAULT_EXPORT_TIMEOUT_MS;
+    this.shutdownTimeoutMs =
+      opts.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    this.clientInitTimeoutMs =
+      opts.clientInitTimeoutMs ?? DEFAULT_CLIENT_INIT_TIMEOUT_MS;
+    this.metadataTimeoutMs =
+      opts.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS;
+    this.debugFn = opts.debugFn ?? ((msg: string) => debug(msg));
+    this.exporterOptions = {
+      exportTimeoutMs: this.exportTimeoutMs,
+      permanentInitialBackoffMs: opts.permanentInitialBackoffMs,
+      permanentMaxBackoffMs: opts.permanentMaxBackoffMs,
+      transientInitialBackoffMs: opts.transientInitialBackoffMs,
+      transientMaxBackoffMs: opts.transientMaxBackoffMs,
+      backoffJitter: opts.backoffJitter,
+      maxBatchWrite: opts.maxBatchWrite,
+      warnFn: opts.warnFn,
+      debugFn: this.debugFn,
+    };
+    this.monitoringClientFactory = opts.monitoringClientFactory;
+    this.metadataFetcher = opts.metadataFetcher;
 
-    if (opts.enableBuiltInMetrics !== undefined) {
-      this.enabled = opts.enableBuiltInMetrics;
-    } else if (this.effectiveUniverseDomain !== DEFAULT_UNIVERSE_DOMAIN) {
-      telemetryConfig.debugFn(
-        `built-in metrics are off by default in universe "${this.effectiveUniverseDomain}"; pass enableBuiltInMetrics: true to enable them`
+    const customAdminEndpoint =
+      Boolean(opts.sqlAdminAPIEndpoint) &&
+      !isDefaultUniverseEndpoint(opts.sqlAdminAPIEndpoint);
+    const customSqlDataEndpoint =
+      Boolean(opts.sqlDataEndpoint) &&
+      !isDefaultUniverseEndpoint(opts.sqlDataEndpoint);
+    this.hasCustomNonDefaultEndpoint =
+      customAdminEndpoint || customSqlDataEndpoint;
+
+    const isDefaultUniverse =
+      this.effectiveUniverseDomain.toLowerCase() === DEFAULT_UNIVERSE_DOMAIN;
+
+    if (opts.enableBuiltInMetrics === false) {
+      this.enabled = false;
+    } else if (this.hasCustomNonDefaultEndpoint && isDefaultUniverse) {
+      const badEndpoint = sanitizeLogValue(
+        (customAdminEndpoint
+          ? opts.sqlAdminAPIEndpoint
+          : opts.sqlDataEndpoint) ?? ''
+      );
+      this.debugFn(
+        `built-in metrics are disabled because custom endpoint "${badEndpoint}" is paired with default universe "${DEFAULT_UNIVERSE_DOMAIN}"`
       );
       this.enabled = false;
-    } else if (
-      opts.sqlAdminAPIEndpoint &&
-      !isDefaultUniverseEndpoint(opts.sqlAdminAPIEndpoint)
-    ) {
-      telemetryConfig.debugFn(
-        `built-in metrics are off by default for custom admin API endpoint "${opts.sqlAdminAPIEndpoint}"; pass enableBuiltInMetrics: true to enable them`
+    } else if (opts.enableBuiltInMetrics !== undefined) {
+      this.enabled = opts.enableBuiltInMetrics;
+    } else if (!isDefaultUniverse) {
+      this.debugFn(
+        `built-in metrics are off by default in universe "${sanitizeLogValue(
+          this.effectiveUniverseDomain
+        )}"; pass enableBuiltInMetrics: true to enable them`
       );
+      this.enabled = false;
+    } else if (this.hasCustomNonDefaultEndpoint) {
       this.enabled = false;
     } else {
       this.enabled = true;
@@ -1519,7 +1864,7 @@ export class TelemetryManager {
     try {
       await client.close();
     } catch (err) {
-      telemetryConfig.debugFn(
+      this.debugFn(
         `Monitoring client failed to close cleanly: ${singleLine(err)}`
       );
     }
@@ -1531,7 +1876,95 @@ export class TelemetryManager {
       if (this.closed) {
         return;
       }
+      const normalizedUniverse = this.effectiveUniverseDomain.toLowerCase();
+      if (
+        this.hasCustomNonDefaultEndpoint &&
+        normalizedUniverse === DEFAULT_UNIVERSE_DOMAIN
+      ) {
+        this.initialized = true;
+        return;
+      }
+
+      // Probe GCE metadata before constructing the Monitoring client so we can
+      // detect cross-universe GCE environments before any token is sent.
+      const gceMetadata = await getGceMetadata(
+        this.metadataFetcher,
+        this.metadataTimeoutMs
+      );
+      if (this.closed) {
+        return;
+      }
+      if (gceMetadata.onGce) {
+        if (
+          !gceMetadata.universeDomain ||
+          gceMetadata.universeDomain !== normalizedUniverse
+        ) {
+          this.debugFn(
+            `Refusing built-in metrics export: GCE metadata universe "${sanitizeLogValue(
+              gceMetadata.universeDomain ?? UNKNOWN_VALUE
+            )}" does not match configured universe "${sanitizeLogValue(
+              this.effectiveUniverseDomain
+            )}"`
+          );
+          this.initialized = true;
+          return;
+        }
+      }
+
+      // Verify credential universe domain before initializing the client so
+      // cross-universe credentials are never sent to Monitoring.
+      if (typeof this.metricsAuth?.getUniverseDomain === 'function') {
+        try {
+          const authUniverse = await runWithTimeout(
+            this.metricsAuth.getUniverseDomain(),
+            this.clientInitTimeoutMs,
+            'Timed out resolving credentials universe domain'
+          );
+          if (this.closed) {
+            return;
+          }
+          if (
+            typeof authUniverse === 'string' &&
+            authUniverse.trim() &&
+            authUniverse.trim().toLowerCase() !== normalizedUniverse
+          ) {
+            this.debugFn(
+              `Refusing built-in metrics export: credentials universe "${sanitizeLogValue(
+                authUniverse
+              )}" does not match configured universe "${sanitizeLogValue(
+                this.effectiveUniverseDomain
+              )}"`
+            );
+            this.initialized = true;
+            return;
+          }
+        } catch (err) {
+          if (this.closed) {
+            return;
+          }
+          this.debugFn(
+            `Built-in metrics universe validation failed: ${singleLine(err)}`
+          );
+          this.initialized = true;
+          return;
+        }
+      }
+
       this.clientUid = randomUUID();
+      this.clientRegion = parseClientRegionFromZone(gceMetadata.zoneText);
+      this.computePlatform =
+        this.configuredComputePlatform ??
+        detectComputePlatformFromEnv(gceMetadata.onGce);
+      this.principal = await detectPrincipal(
+        this.usedDefaultCredentials,
+        gceMetadata,
+        this.metadataFetcher ?? queryMetadataHttp,
+        this.metadataTimeoutMs
+      );
+      if (this.closed) {
+        return;
+      }
+
       const clientOpts: Record<string, unknown> = {
         auth: this.usedDefaultCredentials
           ? this.metricsAuth
@@ -1543,8 +1976,8 @@ export class TelemetryManager {
       if (this.userAgent) {
         clientOpts['grpc.primary_user_agent'] = this.userAgent;
       }
-      if (telemetryConfig.monitoringClientFactory) {
-        client = telemetryConfig.monitoringClientFactory(clientOpts);
+      if (this.monitoringClientFactory) {
+        client = this.monitoringClientFactory(clientOpts);
       } else {
         const {MetricServiceClient: MonitoringClient} =
           await import('@google-cloud/monitoring');
@@ -1553,29 +1986,15 @@ export class TelemetryManager {
         }
         client = new MonitoringClient(
           clientOpts as ConstructorParameters<typeof MetricServiceClient>[0]
-        ) as unknown as MonitoringClientLike;
+        );
       }
       if (typeof client.initialize === 'function') {
-        await client.initialize();
+        await runWithTimeout(
+          client.initialize(),
+          this.clientInitTimeoutMs,
+          `Timed out initializing Monitoring client after ${this.clientInitTimeoutMs}ms`
+        );
       }
-      if (this.closed) {
-        await this.closeMonitoringClient(client);
-        return;
-      }
-
-      const zoneText = await queryMetadata(METADATA_ZONE_URL);
-      if (this.closed) {
-        await this.closeMonitoringClient(client);
-        return;
-      }
-      const onGce = zoneText !== undefined;
-      this.clientRegion = parseClientRegionFromZone(zoneText);
-      this.computePlatform =
-        this.configuredComputePlatform ?? detectComputePlatformFromEnv(onGce);
-      this.principal = await detectPrincipal(
-        this.usedDefaultCredentials,
-        onGce
-      );
       if (this.closed) {
         await this.closeMonitoringClient(client);
         return;
@@ -1584,7 +2003,7 @@ export class TelemetryManager {
       this.monitoringClient = client;
       this.initialized = true;
     } catch (err) {
-      telemetryConfig.debugFn(
+      this.debugFn(
         `Built-in metrics exporter failed to initialize: ${singleLine(err)}`
       );
       if (client) {
@@ -1618,9 +2037,27 @@ export class TelemetryManager {
       ) {
         return existing.recorder;
       }
+    } else if (this.recorders.size >= MAX_RECORDERS) {
+      if (!this.capWarningLogged) {
+        this.capWarningLogged = true;
+        this.debugFn(
+          `Built-in metrics recorder cap (${MAX_RECORDERS}) reached; dropping metrics for additional instances`
+        );
+      }
+      return new NullMetricRecorder();
     }
+
     let provider = this.providers.get(projectId);
     if (!provider) {
+      if (this.providers.size >= MAX_PROJECT_PROVIDERS) {
+        if (!this.capWarningLogged) {
+          this.capWarningLogged = true;
+          this.debugFn(
+            `Built-in metrics project provider cap (${MAX_PROJECT_PROVIDERS}) reached; dropping metrics for additional projects`
+          );
+        }
+        return new NullMetricRecorder();
+      }
       provider = new TelemetryProvider({
         projectId,
         clientUid: this.clientUid,
@@ -1630,6 +2067,9 @@ export class TelemetryManager {
         connectorVersion: CONNECTOR_VERSION,
         monitoringClient: this.monitoringClient,
         principal: this.principal,
+        exportIntervalMs: this.exportIntervalMs,
+        shutdownTimeoutMs: this.shutdownTimeoutMs,
+        ...this.exporterOptions,
       });
       this.providers.set(projectId, provider);
     }
@@ -1668,7 +2108,7 @@ export class TelemetryManager {
   }
 
   private async doShutdown(): Promise<void> {
-    const deadline = Date.now() + telemetryConfig.shutdownTimeoutMs;
+    const deadline = Date.now() + this.shutdownTimeoutMs;
     const providers = Array.from(this.providers.values());
     this.providers.clear();
     this.recorders.clear();
