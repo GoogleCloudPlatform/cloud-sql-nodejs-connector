@@ -38,6 +38,7 @@ import {
   detectDatabaseEngineType,
   MetricAttributes,
   MetricRecorder,
+  NullMetricRecorder,
   TelemetryManager,
 } from './telemetry';
 
@@ -418,6 +419,22 @@ export class Connector {
     recorder.recordOpenConnectionCount(attrs);
   }
 
+  private getConnectionRecorder(
+    instanceInfo: InstanceConnectionInfo,
+    databaseVersion?: string,
+    sqlDataEndpoint?: string
+  ): MetricRecorder {
+    if (this.telemetry.isBlockedByCustomEndpoint(sqlDataEndpoint)) {
+      return new NullMetricRecorder();
+    }
+    return this.telemetry.getRecorder(
+      instanceInfo.projectId,
+      instanceInfo.regionId,
+      instanceInfo.instanceId,
+      detectDatabaseEngineType(databaseVersion)
+    );
+  }
+
   private getSqlDataState(connectionName: string): SqlDataState {
     let state = this.sqlDataStates.get(connectionName);
     if (!state) {
@@ -451,12 +468,17 @@ export class Connector {
       });
     }
 
-    await this.telemetry.ensureInitialized();
-    if (instances.isClosed()) {
-      throw new CloudSQLConnectorError({
-        code: 'ERRCLOSED',
-        message: 'The connector was closed.',
-      });
+    const skipMetricsForCall = this.telemetry.isBlockedByCustomEndpoint(
+      opts.sqlDataEndpoint
+    );
+    if (!skipMetricsForCall) {
+      await this.telemetry.ensureInitialized();
+      if (instances.isClosed()) {
+        throw new CloudSQLConnectorError({
+          code: 'ERRCLOSED',
+          message: 'The connector was closed.',
+        });
+      }
     }
     const startTimeMs = Date.now();
 
@@ -466,10 +488,10 @@ export class Connector {
       this.sqlAdminFetcher
     );
     const connectionName = `${instanceInfo.projectId}:${instanceInfo.regionId}:${instanceInfo.instanceId}`;
-    const recorder = this.telemetry.getRecorder(
-      instanceInfo.projectId,
-      instanceInfo.regionId,
-      instanceInfo.instanceId
+    const recorder = this.getConnectionRecorder(
+      instanceInfo,
+      undefined,
+      opts.sqlDataEndpoint
     );
 
     let ipType = opts.ipType || IpAddressTypes.PUBLIC;
@@ -526,11 +548,10 @@ export class Connector {
           const verifiedDbVersion =
             await this.verifySqlDataDomainName(instanceInfo);
           if (verifiedDbVersion) {
-            this.telemetry.getRecorder(
-              instanceInfo.projectId,
-              instanceInfo.regionId,
-              instanceInfo.instanceId,
-              detectDatabaseEngineType(verifiedDbVersion)
+            this.getConnectionRecorder(
+              instanceInfo,
+              verifiedDbVersion,
+              opts.sqlDataEndpoint
             );
           }
         }
@@ -540,11 +561,10 @@ export class Connector {
           const loadedSqlDataInstance =
             instances.getEntry(resolvedOpts)?.instance;
           if (loadedSqlDataInstance?.databaseVersion) {
-            this.telemetry.getRecorder(
-              instanceInfo.projectId,
-              instanceInfo.regionId,
-              instanceInfo.instanceId,
-              detectDatabaseEngineType(loadedSqlDataInstance.databaseVersion)
+            this.getConnectionRecorder(
+              instanceInfo,
+              loadedSqlDataInstance.databaseVersion,
+              opts.sqlDataEndpoint
             );
           }
         }
@@ -556,10 +576,10 @@ export class Connector {
           instanceInfo
         );
       } catch (err) {
-        const currentRecorder = this.telemetry.getRecorder(
-          instanceInfo.projectId,
-          instanceInfo.regionId,
-          instanceInfo.instanceId
+        const currentRecorder = this.getConnectionRecorder(
+          instanceInfo,
+          undefined,
+          opts.sqlDataEndpoint
         );
         this.recordDialFailure(
           currentRecorder,
@@ -576,10 +596,10 @@ export class Connector {
     try {
       await instances.loadInstance(resolvedOpts);
     } catch (err) {
-      const currentRecorder = this.telemetry.getRecorder(
-        instanceInfo.projectId,
-        instanceInfo.regionId,
-        instanceInfo.instanceId
+      const currentRecorder = this.getConnectionRecorder(
+        instanceInfo,
+        undefined,
+        opts.sqlDataEndpoint
       );
       this.recordDialFailure(
         currentRecorder,
@@ -594,11 +614,10 @@ export class Connector {
 
     const loadedInstance = instances.getEntry(resolvedOpts)?.instance;
     if (loadedInstance?.databaseVersion) {
-      this.telemetry.getRecorder(
-        instanceInfo.projectId,
-        instanceInfo.regionId,
-        instanceInfo.instanceId,
-        detectDatabaseEngineType(loadedInstance.databaseVersion)
+      this.getConnectionRecorder(
+        instanceInfo,
+        loadedInstance.databaseVersion,
+        opts.sqlDataEndpoint
       );
     }
 
@@ -695,11 +714,10 @@ export class Connector {
       if (!target) {
         return undefined;
       }
-      return this.telemetry.getRecorder(
-        target.projectId,
-        target.regionId,
-        target.instanceId,
-        detectDatabaseEngineType(dbVersion)
+      return this.getConnectionRecorder(
+        target,
+        dbVersion,
+        opts.sqlDataEndpoint
       );
     };
 
@@ -910,10 +928,10 @@ export class Connector {
           };
           await instances.loadInstance(fallbackOpts);
         } catch (err) {
-          const fallbackRecorder = this.telemetry.getRecorder(
-            instanceInfo.projectId,
-            instanceInfo.regionId,
-            instanceInfo.instanceId
+          const fallbackRecorder = this.getConnectionRecorder(
+            instanceInfo,
+            undefined,
+            opts.sqlDataEndpoint
           );
           this.recordDialFailure(
             fallbackRecorder,
@@ -992,10 +1010,10 @@ export class Connector {
         }
 
         const dialStartMs = Date.now();
-        const dialRecorder = this.telemetry.getRecorder(
-          instanceInfo.projectId,
-          instanceInfo.regionId,
-          instanceInfo.instanceId
+        const dialRecorder = this.getConnectionRecorder(
+          instanceInfo,
+          undefined,
+          opts.sqlDataEndpoint
         );
         if (state.cooldownUntil && dialStartMs < state.cooldownUntil) {
           const err = new CloudSQLConnectorError({

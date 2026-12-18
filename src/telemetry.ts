@@ -30,7 +30,7 @@ import {
   PushMetricExporter,
   ResourceMetrics,
 } from '@opentelemetry/sdk-metrics';
-import {AuthClient, GoogleAuth} from 'google-auth-library';
+import {AuthClient, Compute, GoogleAuth} from 'google-auth-library';
 import {AuthTypes} from './auth-types';
 import {CloudSQLConnectorError} from './errors';
 import {IpAddressTypes} from './ip-addresses';
@@ -225,7 +225,6 @@ export function resetPermanentErrorWarningForTests(): void {
 const ANSI_ESCAPE_RE =
   /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
-const UNSAFE_ENDPOINT_RE = /[\s\\\x00-\x1f\x7f]/;
 /* eslint-enable no-control-regex */
 
 export function sanitizeLogValue(value: string): string {
@@ -237,6 +236,8 @@ export function sanitizeLogValue(value: string): string {
     .trim();
 }
 
+const DEFAULT_UNIVERSE_ENDPOINT_RE =
+  /^(?:https:\/\/)?([a-zA-Z0-9.-]+)(?::443)?\/?$/;
 const STRICT_HOST_RE =
   /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
 
@@ -244,32 +245,20 @@ export function isDefaultUniverseEndpoint(endpoint?: string): boolean {
   if (!endpoint) {
     return true;
   }
-  if (UNSAFE_ENDPOINT_RE.test(endpoint)) {
+  const match = DEFAULT_UNIVERSE_ENDPOINT_RE.exec(endpoint);
+  if (!match) {
     return false;
   }
-  try {
-    const hasScheme = endpoint.includes('://');
-    const parsed = new URL(hasScheme ? endpoint : `https://${endpoint}`);
-    if (parsed.protocol !== 'https:') {
-      return false;
-    }
-    if (parsed.username !== '' || parsed.password !== '') {
-      return false;
-    }
-    if (parsed.port !== '' && parsed.port !== '443') {
-      return false;
-    }
-    const host = parsed.hostname.replace(/\.$/, '').toLowerCase();
-    if (!STRICT_HOST_RE.test(host)) {
-      return false;
-    }
-    return (
-      host === DEFAULT_UNIVERSE_DOMAIN ||
-      host.endsWith(`.${DEFAULT_UNIVERSE_DOMAIN}`)
-    );
-  } catch {
+  const rawHost = match[1].toLowerCase();
+  // Strip at most one trailing dot (FQDN form); double dots fail STRICT_HOST_RE.
+  const host = rawHost.endsWith('.') ? rawHost.slice(0, -1) : rawHost;
+  if (!STRICT_HOST_RE.test(host)) {
     return false;
   }
+  return (
+    host === DEFAULT_UNIVERSE_DOMAIN ||
+    host.endsWith(`.${DEFAULT_UNIVERSE_DOMAIN}`)
+  );
 }
 
 export function authTypeValue(authType?: AuthTypes | string): string {
@@ -416,11 +405,14 @@ export function queryMetadataHttp(
   });
 }
 
-interface CachedGceMetadata {
+export interface CachedGceMetadata {
   onGce: boolean;
   zoneText?: string;
   universeDomain?: string;
   emailPromise?: Promise<string>;
+  // Only definitive 200/404 metadata responses are cached permanently;
+  // transient 5xx/timeout/network failures are not cached across instances.
+  cacheable: boolean;
 }
 
 let processGceMetadataCache: Promise<CachedGceMetadata> | undefined;
@@ -434,36 +426,69 @@ async function probeGceMetadata(
   timeoutMs: number
 ): Promise<CachedGceMetadata> {
   const zoneResp = await fetcher(METADATA_ZONE_PATH, timeoutMs);
+  if (zoneResp?.statusCode === 404) {
+    return {onGce: false, cacheable: true};
+  }
   if (!zoneResp || zoneResp.statusCode !== 200 || !zoneResp.body) {
-    return {onGce: false};
+    return {onGce: false, cacheable: false};
   }
   const universeResp = await fetcher(METADATA_UNIVERSE_PATH, timeoutMs);
   let universeDomain: string | undefined;
+  let universeCacheable = false;
   if (universeResp?.statusCode === 200 && universeResp.body) {
     universeDomain = universeResp.body.trim().toLowerCase();
+    universeCacheable = true;
   } else if (universeResp?.statusCode === 404) {
     // Older GCE metadata servers without the universe-domain endpoint run in
     // the default googleapis.com universe.
     universeDomain = DEFAULT_UNIVERSE_DOMAIN;
+    universeCacheable = true;
   }
   return {
     onGce: true,
     zoneText: zoneResp.body,
     universeDomain,
+    cacheable: universeCacheable,
   };
 }
 
 function getGceMetadata(
   customFetcher: MetadataFetcher | undefined,
-  timeoutMs: number
+  timeoutMs: number,
+  useCache = !customFetcher
 ): Promise<CachedGceMetadata> {
-  if (customFetcher) {
-    return probeGceMetadata(customFetcher, timeoutMs);
+  const fetcher = customFetcher ?? queryMetadataHttp;
+  if (!useCache) {
+    return probeGceMetadata(fetcher, timeoutMs);
   }
   if (!processGceMetadataCache) {
-    processGceMetadataCache = probeGceMetadata(queryMetadataHttp, timeoutMs);
+    const p = probeGceMetadata(fetcher, timeoutMs).then(result => {
+      if (!result.cacheable && processGceMetadataCache === p) {
+        processGceMetadataCache = undefined;
+      }
+      return result;
+    });
+    processGceMetadataCache = p;
   }
   return processGceMetadataCache;
+}
+
+export function getGceMetadataForTests(
+  fetcher: MetadataFetcher,
+  timeoutMs: number
+): Promise<CachedGceMetadata> {
+  return getGceMetadata(fetcher, timeoutMs, true);
+}
+
+function isComputeAuthClient(client: unknown): boolean {
+  if (client instanceof Compute) {
+    return true;
+  }
+  return (
+    typeof client === 'object' &&
+    client !== null &&
+    client.constructor?.name === 'Compute'
+  );
 }
 
 const CLIENT_REGION_RE = /^[a-z][a-z0-9-]{0,62}$/;
@@ -1848,6 +1873,14 @@ export class TelemetryManager {
     }
   }
 
+  isBlockedByCustomEndpoint(endpoint?: string): boolean {
+    return (
+      Boolean(endpoint) &&
+      !isDefaultUniverseEndpoint(endpoint) &&
+      this.effectiveUniverseDomain.toLowerCase() === DEFAULT_UNIVERSE_DOMAIN
+    );
+  }
+
   async ensureInitialized(): Promise<void> {
     if (!this.enabled || this.closed || this.initialized) {
       return;
@@ -1911,8 +1944,45 @@ export class TelemetryManager {
         }
       }
 
-      // Verify credential universe domain before initializing the client so
-      // cross-universe credentials are never sent to Monitoring.
+      // Verify resolved auth client and credential universe domain before
+      // initializing the client so cross-universe credentials are never sent
+      // to Monitoring.
+      if (typeof this.metricsAuth?.getClient === 'function') {
+        try {
+          const authClient = await runWithTimeout(
+            this.metricsAuth.getClient(),
+            this.clientInitTimeoutMs,
+            'Timed out resolving auth client'
+          );
+          if (this.closed) {
+            return;
+          }
+          if (
+            isComputeAuthClient(authClient) &&
+            (!gceMetadata.onGce ||
+              !gceMetadata.universeDomain ||
+              gceMetadata.universeDomain !== normalizedUniverse)
+          ) {
+            this.debugFn(
+              `Refusing built-in metrics export: Compute credentials require verified GCE metadata universe matching "${sanitizeLogValue(
+                this.effectiveUniverseDomain
+              )}"`
+            );
+            this.initialized = true;
+            return;
+          }
+        } catch (err) {
+          if (this.closed) {
+            return;
+          }
+          this.debugFn(
+            `Built-in metrics auth client resolution failed: ${singleLine(err)}`
+          );
+          this.initialized = true;
+          return;
+        }
+      }
+
       if (typeof this.metricsAuth?.getUniverseDomain === 'function') {
         try {
           const authUniverse = await runWithTimeout(
@@ -1923,14 +1993,15 @@ export class TelemetryManager {
           if (this.closed) {
             return;
           }
+          const trimmedUniverse =
+            typeof authUniverse === 'string' ? authUniverse.trim() : '';
           if (
-            typeof authUniverse === 'string' &&
-            authUniverse.trim() &&
-            authUniverse.trim().toLowerCase() !== normalizedUniverse
+            !trimmedUniverse ||
+            trimmedUniverse.toLowerCase() !== normalizedUniverse
           ) {
             this.debugFn(
               `Refusing built-in metrics export: credentials universe "${sanitizeLogValue(
-                authUniverse
+                trimmedUniverse || UNKNOWN_VALUE
               )}" does not match configured universe "${sanitizeLogValue(
                 this.effectiveUniverseDomain
               )}"`
@@ -2007,7 +2078,10 @@ export class TelemetryManager {
         `Built-in metrics exporter failed to initialize: ${singleLine(err)}`
       );
       if (client) {
-        await this.closeMonitoringClient(client);
+        // Do not await close() here: in GAPIC clients, close() chains onto
+        // the pending initialize() stub promise and would re-hang past the
+        // init timeout.
+        void this.closeMonitoringClient(client);
       }
       this.monitoringClient = undefined;
       this.initialized = true;

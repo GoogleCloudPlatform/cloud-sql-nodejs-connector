@@ -24,7 +24,7 @@ import {
   InstrumentType,
   ResourceMetrics,
 } from '@opentelemetry/sdk-metrics';
-import {AuthClient, GoogleAuth, JWT} from 'google-auth-library';
+import {AuthClient, Compute, GoogleAuth, JWT} from 'google-auth-library';
 import t from 'tap';
 import {AuthTypes} from '../src/auth-types';
 import {CloudSQLConnectorError} from '../src/errors';
@@ -43,6 +43,7 @@ import {
   detectComputePlatformFromEnv,
   detectDatabaseEngineType,
   formatRemediationHint,
+  getGceMetadataForTests,
   ipTypeValue,
   isDefaultUniverseEndpoint,
   MAX_PROJECT_PROVIDERS,
@@ -56,6 +57,7 @@ import {
   parseComputePlatform,
   PART_CLIENT_TO_PROXY,
   queryMetadataHttp,
+  resetMetadataCacheForTests,
   resetPermanentErrorWarningForTests,
   sanitizeLogValue,
   ServiceTimeSeriesExporter,
@@ -870,30 +872,42 @@ t.test(
     t.equal(errCloseCalls, 1, 'constructed client closed on init failure');
     await mgrErr.shutdown();
 
-    // Hanging client.initialize() times out and closes the client cleanly.
+    // Hanging client.initialize() times out promptly even when close() chains
+    // onto the stuck initialize() promise (as GAPIC MetricServiceClient does).
     let timeoutCloseCalls = 0;
+    const stuckInit = new Promise<void>(() => {});
     const mgrTimeout = new TelemetryManager({
       metricsAuth: makeTestAuth(),
       usedDefaultCredentials: false,
       clientInitTimeoutMs: 25,
       monitoringClientFactory: () => ({
-        async initialize() {
-          await new Promise(() => {});
+        initialize() {
+          return stuckInit;
         },
         async createServiceTimeSeries() {},
         async close() {
           timeoutCloseCalls += 1;
+          await stuckInit;
         },
       }),
       metadataFetcher: async () => undefined,
     });
     const keepAlive = setTimeout(() => {}, 1_000);
+    const startMs = Date.now();
     try {
       await mgrTimeout.ensureInitialized();
     } finally {
       clearTimeout(keepAlive);
     }
-    t.equal(timeoutCloseCalls, 1, 'hanging client closed on init timeout');
+    t.ok(
+      Date.now() - startMs < 500,
+      'ensureInitialized returns promptly without waiting on stuck close()'
+    );
+    t.equal(
+      timeoutCloseCalls,
+      1,
+      'hanging client close() kicked off on timeout'
+    );
     await mgrTimeout.shutdown();
   }
 );
@@ -1135,6 +1149,116 @@ t.test(
       'never constructs Monitoring client on credential universe mismatch'
     );
     await mgrCredMismatch.shutdown();
+
+    // Empty or whitespace-only authUniverse is rejected (fail-closed).
+    for (const blankUniverse of ['', '   ']) {
+      let blankCalls = 0;
+      const blankAuth = makeTestAuth();
+      blankAuth.getUniverseDomain = async () => blankUniverse;
+      const mgrBlank = new TelemetryManager({
+        metricsAuth: blankAuth,
+        usedDefaultCredentials: false,
+        monitoringClientFactory: () => {
+          blankCalls += 1;
+          return new FakeMonitoringClient();
+        },
+        metadataFetcher: async () => undefined,
+      });
+      await mgrBlank.ensureInitialized();
+      t.equal(
+        blankCalls,
+        0,
+        `refuses export on blank authUniverse "${blankUniverse}"`
+      );
+      await mgrBlank.shutdown();
+    }
+
+    // Compute client fails closed when GCE metadata is unavailable.
+    let computeBlockedCalls = 0;
+    const computeAuth = new GoogleAuth({authClient: new Compute()});
+    const mgrComputeNoMeta = new TelemetryManager({
+      metricsAuth: computeAuth,
+      usedDefaultCredentials: false,
+      monitoringClientFactory: () => {
+        computeBlockedCalls += 1;
+        return new FakeMonitoringClient();
+      },
+      metadataFetcher: async () => undefined,
+    });
+    await mgrComputeNoMeta.ensureInitialized();
+    t.equal(
+      computeBlockedCalls,
+      0,
+      'Compute auth fails closed when GCE metadata is unavailable'
+    );
+    t.ok(
+      mgrComputeNoMeta.getRecorder('p', 'r', 'i') instanceof NullMetricRecorder
+    );
+    await mgrComputeNoMeta.shutdown();
+
+    // Compute client succeeds when GCE metadata verifies matching universe.
+    let computeAllowedCalls = 0;
+    const mgrComputeWithMeta = new TelemetryManager({
+      metricsAuth: new GoogleAuth({authClient: new Compute()}),
+      usedDefaultCredentials: false,
+      monitoringClientFactory: () => {
+        computeAllowedCalls += 1;
+        return new FakeMonitoringClient();
+      },
+      metadataFetcher: async path => {
+        if (path === METADATA_ZONE_PATH) {
+          return {statusCode: 200, body: 'projects/123/zones/us-central1-a'};
+        }
+        if (path === METADATA_UNIVERSE_PATH) {
+          return {statusCode: 200, body: 'googleapis.com'};
+        }
+        return undefined;
+      },
+    });
+    await mgrComputeWithMeta.ensureInitialized();
+    t.equal(
+      computeAllowedCalls,
+      1,
+      'Compute auth allowed when GCE metadata universe matches'
+    );
+    await mgrComputeWithMeta.shutdown();
+
+    // Transient /instance/zone failures are NOT permanently cached; definitive
+    // 200 and 404 responses ARE cached process-wide.
+    resetMetadataCacheForTests();
+    t.teardown(() => resetMetadataCacheForTests());
+    let zoneProbes = 0;
+    const flakyFetcher = async (path: string) => {
+      if (path === METADATA_ZONE_PATH) {
+        zoneProbes += 1;
+        if (zoneProbes === 1) {
+          return undefined; // transient timeout / 5xx
+        }
+        return {statusCode: 200, body: 'projects/123/zones/us-central1-a'};
+      }
+      if (path === METADATA_UNIVERSE_PATH) {
+        return {statusCode: 200, body: 'googleapis.com'};
+      }
+      return undefined;
+    };
+    const first = await getGceMetadataForTests(flakyFetcher, 100);
+    t.equal(first.onGce, false, 'transient failure returns onGce: false');
+    const second = await getGceMetadataForTests(flakyFetcher, 100);
+    t.equal(second.onGce, true, 'retries after transient failure');
+    t.equal(second.universeDomain, 'googleapis.com');
+    const third = await getGceMetadataForTests(flakyFetcher, 100);
+    t.equal(third.onGce, true);
+    t.equal(zoneProbes, 2, 'definitive 200 result is cached across calls');
+
+    resetMetadataCacheForTests();
+    let notFoundProbes = 0;
+    const notFoundFetcher = async () => {
+      notFoundProbes += 1;
+      return {statusCode: 404};
+    };
+    await getGceMetadataForTests(notFoundFetcher, 100);
+    await getGceMetadataForTests(notFoundFetcher, 100);
+    t.equal(notFoundProbes, 1, 'definitive 404 response is cached');
   }
 );
 
@@ -1145,6 +1269,36 @@ t.test(
     t.equal(
       isDefaultUniverseEndpoint('https://sqladmin.googleapis.com:443'),
       true
+    );
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com/'),
+      true
+    );
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com.'),
+      true
+    );
+    t.equal(isDefaultUniverseEndpoint('//sqladmin.googleapis.com'), false);
+    t.equal(
+      isDefaultUniverseEndpoint('https:///sqladmin.googleapis.com'),
+      false
+    );
+    t.equal(
+      isDefaultUniverseEndpoint('https://@sqladmin.googleapis.com'),
+      false
+    );
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com/path?q=1'),
+      false
+    );
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com#frag'),
+      false
+    );
+    t.equal(isDefaultUniverseEndpoint('https://.googleapis.com'), false);
+    t.equal(
+      isDefaultUniverseEndpoint('https://sqladmin.googleapis.com..'),
+      false
     );
     t.equal(isDefaultUniverseEndpoint('http://sqladmin.googleapis.com'), false);
     t.equal(

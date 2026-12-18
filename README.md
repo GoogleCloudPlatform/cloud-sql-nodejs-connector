@@ -528,7 +528,9 @@ case-insensitive string equivalent (validated by `parseComputePlatform`).
 
 Metrics are exported every 60 seconds and flushed when `await connector.closeAsync()`
 (or `await using connector = new Connector()`) is called, so short-lived
-processes should await `connector.closeAsync()` before exiting.
+processes should await `connector.closeAsync()` before exiting. In short-lived
+scripts where a firewall silently drops egress to `monitoring.googleapis.com`,
+pass `enableBuiltInMetrics: false` to avoid lingering gRPC connect attempts.
 
 These metrics are in **BETA**: label values are documented in the metric
 descriptors and pinned by tests, but the feature is subject to the Cloud SQL

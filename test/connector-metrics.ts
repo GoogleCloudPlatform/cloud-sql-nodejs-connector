@@ -678,3 +678,69 @@ t.test(
     );
   }
 );
+
+t.test(
+  'per-call custom non-default ConnectionOptions.sqlDataEndpoint suppresses metrics on default universe',
+  async t => {
+    setupCredentials(t);
+
+    let activeStream: Duplex | undefined;
+    const {Connector: MockConnector} = t.mockRequire('../src/connector', {
+      '../src/telemetry': stubTelemetryModule,
+      '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
+        '@google-cloud/sql': {
+          v1beta4: {
+            SqlDataServiceClient: class {
+              async initialize() {}
+              streamSqlData() {
+                activeStream = new Duplex({
+                  objectMode: true,
+                  write(_chunk, _encoding, callback) {
+                    callback();
+                  },
+                  read() {},
+                });
+                return activeStream;
+              }
+              async close() {}
+            },
+          },
+        },
+      }),
+    });
+
+    const connector = new MockConnector({auth: new GoogleAuth()});
+    const rec = new CountingRecorder();
+    getTelemetry(connector).setRecorderForTests(
+      'my-project:us-east1:my-instance',
+      rec
+    );
+
+    const driverOpts = await connector.getOptions({
+      instanceConnectionName: 'my-project:us-east1:my-instance',
+      ipType: IpAddressTypes.SQL_DATA,
+      sqlDataEndpoint: 'https://custom-sqldata.internal.example',
+    });
+    const sock = driverOpts.stream();
+    sock.on('error', () => {});
+
+    for (let i = 0; i < 50 && !activeStream; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    t.ok(activeStream, 'SQL Data stream created');
+
+    const gotData = new Promise<void>(resolve => sock.once('data', resolve));
+    activeStream!.push({data: {data: Buffer.from('ok')}});
+    await gotData;
+
+    await connector.closeAsync();
+
+    t.equal(
+      rec.openCount.length,
+      0,
+      'no dial attempts recorded for custom non-default sqlDataEndpoint'
+    );
+    t.equal(rec.openConnections, 0);
+    t.equal(rec.closedCount.length, 0);
+  }
+);
