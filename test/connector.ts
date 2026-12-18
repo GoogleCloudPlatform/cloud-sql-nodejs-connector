@@ -17,24 +17,57 @@ import {AddressInfo, createServer, Socket} from 'node:net';
 import {Duplex} from 'node:stream';
 import * as grpc from '@grpc/grpc-js';
 import {v1beta4} from '@google-cloud/sql';
-import {Compute} from 'google-auth-library';
+import {AuthClient} from 'google-auth-library';
 import t from 'tap';
 import {Connector, ConnectorOptions, cooldownBackoff} from '../src/connector';
+import * as telemetryModule from '../src/telemetry';
 import {setupCredentials} from './fixtures/setup-credentials';
 import {setUniverseDomainEnv} from './fixtures/setup-universe-domain';
 import {IpAddressTypes} from '../src/ip-addresses';
 import {CA_CERT, CLIENT_CERT, CLIENT_KEY} from './fixtures/certs';
 import {AuthTypes} from '../src/auth-types';
 import {SQLAdminFetcherOptions} from '../src/sqladmin-fetcher';
+import * as sqlDataClientModule from '../src/sql-data-client';
 import {SqlDataClientOptions} from '../src/sql-data-client';
 import {SocketOptions} from '../src/socket';
+
+class StubTelemetryManager extends telemetryModule.TelemetryManager {
+  constructor(opts: telemetryModule.TelemetryManagerOptions) {
+    super({
+      ...opts,
+      monitoringClientFactory: () => {
+        throw new Error('no Cloud Monitoring client in unit tests');
+      },
+      metadataFetcher: async () => undefined,
+    });
+  }
+}
+
+const stubTelemetryModule = {
+  ...telemetryModule,
+  TelemetryManager: StubTelemetryManager,
+};
+
+// Reuse already-loaded heavy modules across t.mockRequire('../src/connector')
+// calls unless overridden by a test's mocks, avoiding ~35 redundant ts-node
+// recompilations per run.
+function mockConnector(
+  test: Tap.Test,
+  mocks: Record<string, unknown>
+): {Connector: typeof Connector} {
+  return test.mockRequire('../src/connector', {
+    '../src/telemetry': stubTelemetryModule,
+    '../src/sql-data-client': sqlDataClientModule,
+    ...mocks,
+  });
+}
 
 t.test('Connector', async t => {
   setupCredentials(t); // setup google-auth credentials mocks
 
   // mocks sql admin fetcher and generateKeys modules
   // so that they can return a deterministic result
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         getInstanceMetadata() {
@@ -84,7 +117,7 @@ t.test('Connector missing instance info error', async t => {
 
   // mocks sql admin fetcher and generateKeys modules
   // so that they can return a deterministic result
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         getInstanceMetadata() {
@@ -138,7 +171,7 @@ t.test('Connector bad instance info error', async t => {
 
   // mocks sql admin fetcher and generateKeys modules
   // so that they can return a deterministic result
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         getInstanceMetadata() {
@@ -194,7 +227,7 @@ t.test('start only a single instance info per connection name', async t => {
 
   // mocks sql admin fetcher and generateKeys modules
   // so that they can return a deterministic result
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         getInstanceMetadata() {
@@ -256,7 +289,7 @@ t.test(
     let instancesCreated = 0;
     // mocks sql admin fetcher and generateKeys modules
     // so that they can return a deterministic result
-    const {Connector} = t.mockRequire('../src/connector', {
+    const {Connector} = mockConnector(t, {
       '../src/sqladmin-fetcher': {
         SQLAdminFetcher: class {
           getInstanceMetadata() {
@@ -317,7 +350,7 @@ t.test('Connector, supporting Tedious driver', async t => {
 
   // mocks sql admin fetcher and generateKeys modules
   // so that they can return a deterministic result
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         getInstanceMetadata() {
@@ -409,7 +442,7 @@ t.test('Connector force refresh on socket connection error', async t => {
 
   // mocks sql admin fetcher and generateKeys modules
   // so that they can return a deterministic result
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         getInstanceMetadata() {
@@ -467,7 +500,7 @@ t.test('Connector, custom sqlAdminAPIEndpoint', async t => {
   let actualsqlAdminAPIEndpoint: string | undefined;
   // mocks sql admin fetcher to check that the custom
   // sqlAdminAPIEndpoint is correctly passed into it
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         constructor({sqlAdminAPIEndpoint}: SQLAdminFetcherOptions) {
@@ -487,7 +520,7 @@ t.test('Connector, custom universeDomain', async t => {
   let actualUniverseDomain: string | undefined;
   // mocks sql admin fetcher to check that the custom
   // universeDomain is correctly passed into it
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         constructor({universeDomain}: SQLAdminFetcherOptions) {
@@ -507,7 +540,7 @@ t.test('Connector, custom userAgent', async t => {
   let actualUserAgent: string | undefined;
   // mocks sql admin fetcher to check that the custom
   // userAgent is correctly passed into it
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         constructor({userAgent}: SQLAdminFetcherOptions) {
@@ -547,7 +580,7 @@ function setupConnectorModule(t) {
   };
   // mocks sql admin fetcher and generateKeys modules
   // so that they can return a deterministic result
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         async getInstanceMetadata(info: {instanceId?: string}) {
@@ -1024,7 +1057,7 @@ t.test(
       },
     };
 
-    const {Connector} = t.mockRequire('../src/connector', {
+    const {Connector} = mockConnector(t, {
       '../src/dns-lookup': mockDns,
       '../src/cloud-sql-instance': t.mockRequire('../src/cloud-sql-instance', {
         '../src/dns-lookup': mockDns,
@@ -1112,7 +1145,7 @@ t.test('Connector startLocalProxy manages and cleans up sockets', async t => {
   let serverClosed = false;
   let mockServer: EventEmitter & {listen: Function; close: Function};
 
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     'node:net': {
       createServer() {
         mockServer = Object.assign(new EventEmitter(), {
@@ -1266,7 +1299,7 @@ t.test(
   'Connector getOptions with SQL_DATA does not mutate caller options',
   async t => {
     setupCredentials(t);
-    const {Connector} = t.mockRequire('../src/connector', {
+    const {Connector} = mockConnector(t, {
       '../src/sqladmin-fetcher': {
         SQLAdminFetcher: class {
           getInstanceMetadata() {
@@ -1317,7 +1350,7 @@ t.test(
   async t => {
     setupCredentials(t);
     const tunnelSocket = new Socket();
-    const {Connector} = t.mockRequire('../src/connector', {
+    const {Connector} = mockConnector(t, {
       '../src/sqladmin-fetcher': {
         SQLAdminFetcher: class {},
       },
@@ -1359,7 +1392,7 @@ t.test(
     setupCredentials(t);
     let metadataCalls = 0;
     let capturedFallbackOpts: SqlDataClientOptions | undefined;
-    const {Connector} = t.mockRequire('../src/connector', {
+    const {Connector} = mockConnector(t, {
       '../src/sqladmin-fetcher': {
         SQLAdminFetcher: class {
           getInstanceMetadata() {
@@ -1442,7 +1475,7 @@ t.test(
   async t => {
     setupCredentials(t);
     let capturedFallbackOpts: SqlDataClientOptions | undefined;
-    const {Connector} = t.mockRequire('../src/connector', {
+    const {Connector} = mockConnector(t, {
       '../src/sqladmin-fetcher': {
         SQLAdminFetcher: class {
           getInstanceMetadata() {
@@ -1516,7 +1549,7 @@ t.test(
   async t => {
     setupCredentials(t);
     let capturedFallbackOpts: SqlDataClientOptions | undefined;
-    const {Connector} = t.mockRequire('../src/connector', {
+    const {Connector} = mockConnector(t, {
       '../src/sqladmin-fetcher': {
         SQLAdminFetcher: class {
           getInstanceMetadata() {
@@ -1618,7 +1651,7 @@ t.test('cooldownBackoff calculates expected backoff with jitter', async t => {
 t.test('Connector handles ResourceExhausted cooldown and reset', async t => {
   setupCredentials(t);
   let capturedOpts: SqlDataClientOptions | undefined;
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         getInstanceMetadata() {
@@ -1827,7 +1860,8 @@ t.test(
         // gRPC SqlDataServiceClient instead of opening a gRPC channel.
         let clientOptions: Record<string, unknown> | undefined;
         let onStream = () => {};
-        const {Connector} = t.mockRequire('../src/connector', {
+
+        const {Connector} = mockConnector(t, {
           '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
             '@google-cloud/sql': {
               v1beta4: {
@@ -1912,19 +1946,37 @@ t.test(
       },
     ];
 
+    class UniverseAuthClient extends AuthClient {
+      readonly universeDomain: string;
+      constructor(universeDomain: string) {
+        super();
+        this.universeDomain = universeDomain;
+      }
+      async getAccessToken() {
+        return {token: 'test-token', res: null};
+      }
+      async getRequestHeaders() {
+        return new Headers({Authorization: 'Bearer test-token'});
+      }
+      async request(): Promise<never> {
+        throw new Error('unexpected request');
+      }
+    }
+
     // The real gRPC client, with plaintext credentials for the loopback
-    // endpoint.
+    // endpoint while still running google-gax's universe domain validation.
     class LoopbackSqlDataServiceClient extends v1beta4.SqlDataServiceClient {
       constructor(
         opts: ConstructorParameters<typeof v1beta4.SqlDataServiceClient>[0]
       ) {
-        super({...opts, sslCreds: grpc.credentials.createInsecure()});
+        super(opts);
+        this._gaxGrpc._getCredentials = async () =>
+          grpc.credentials.createInsecure();
       }
     }
 
     // Starts a connector whose SQL Data endpoint is a plain TCP server that
-    // counts connection attempts. The credentials are GCE metadata server
-    // credentials, which report googleapis.com unless a universe is set.
+    // counts connection attempts.
     const setup = async (
       t: Tap.Test,
       connectorOpts: ConnectorOptions,
@@ -1942,7 +1994,7 @@ t.test(
         server.close();
       });
 
-      const {Connector} = t.mockRequire('../src/connector', {
+      const {Connector} = mockConnector(t, {
         '../src/sql-data-client': t.mockRequire('../src/sql-data-client', {
           '@google-cloud/sql': {
             v1beta4: {SqlDataServiceClient: LoopbackSqlDataServiceClient},
@@ -1951,7 +2003,7 @@ t.test(
       });
       const connector = new Connector({
         ...connectorOpts,
-        auth: new Compute({universeDomain: credentialUniverse}),
+        auth: new UniverseAuthClient(credentialUniverse),
         sqlDataEndpoint: `127.0.0.1:${(server.address() as AddressInfo).port}`,
       });
       t.teardown(() => connector.close());
@@ -2024,7 +2076,8 @@ t.test(
     t.test('authorized domain succeeds and caches metadata', async t => {
       let metadataCalls = 0;
       let tunnelStarts = 0;
-      const {Connector} = t.mockRequire('../src/connector', {
+
+      const {Connector} = mockConnector(t, {
         '../src/parse-instance-connection-name': {
           resolveInstanceName: async () => ({
             projectId: 'my-project',
@@ -2078,7 +2131,8 @@ t.test(
       'unauthorized domain is rejected before starting SqlDataClient',
       async t => {
         let tunnelStarts = 0;
-        const {Connector} = t.mockRequire('../src/connector', {
+
+        const {Connector} = mockConnector(t, {
           '../src/parse-instance-connection-name': {
             resolveInstanceName: async () => ({
               projectId: 'project-b',
@@ -2176,7 +2230,7 @@ t.test(
       }),
     };
 
-    const {Connector} = t.mockRequire('../src/connector', {
+    const {Connector} = mockConnector(t, {
       '../src/parse-instance-connection-name': mockParseInstanceConnectionName,
       '../src/sqladmin-fetcher': {
         SQLAdminFetcher: class {
@@ -2279,7 +2333,7 @@ t.test(
 
 t.test('Connector.close after a failed initial refresh', async t => {
   // mock the sql admin fetcher so that the instance refresh always fails
-  const {Connector} = t.mockRequire('../src/connector', {
+  const {Connector} = mockConnector(t, {
     '../src/sqladmin-fetcher': {
       SQLAdminFetcher: class {
         getInstanceMetadata() {

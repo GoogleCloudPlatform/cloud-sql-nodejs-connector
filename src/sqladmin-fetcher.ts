@@ -25,6 +25,8 @@ import {getNearestExpiration} from './time';
 import {AuthTypes} from './auth-types';
 import {isGoogleManagedCloudSqlDomain} from './socket';
 
+export const CONNECTOR_VERSION = 'LIBRARY_SEMVER_VERSION';
+
 export interface InstanceMetadata {
   ipAddresses: IpAddresses;
   serverCaCert?: SslCert;
@@ -146,6 +148,8 @@ export class SQLAdminFetcher {
   private readonly client: sqladmin_v1beta4.Sqladmin;
   private readonly auth: GoogleAuth<AuthClient>;
   public readonly adminAuth: GoogleAuth<AuthClient>;
+  public readonly metricsAuth: GoogleAuth<AuthClient>;
+  public readonly usedDefaultCredentials: boolean;
 
   constructor({
     loginAuth,
@@ -154,13 +158,25 @@ export class SQLAdminFetcher {
     userAgent,
   }: SQLAdminFetcherOptions = {}) {
     let auth: GoogleAuth<AuthClient>;
+    this.usedDefaultCredentials = !loginAuth;
 
     if (loginAuth instanceof GoogleAuth) {
       auth = loginAuth;
+      this.metricsAuth = loginAuth;
+    } else if (loginAuth) {
+      auth = new GoogleAuth({
+        authClient: loginAuth,
+        scopes: ['https://www.googleapis.com/auth/sqlservice.admin'],
+      });
+      this.metricsAuth = new GoogleAuth({
+        authClient: loginAuth,
+      });
     } else {
       auth = new GoogleAuth({
-        authClient: loginAuth, // either an `AuthClient` or undefined
         scopes: ['https://www.googleapis.com/auth/sqlservice.admin'],
+      });
+      this.metricsAuth = new GoogleAuth({
+        scopes: ['https://www.googleapis.com/auth/monitoring.write'],
       });
     }
     this.adminAuth = auth;
