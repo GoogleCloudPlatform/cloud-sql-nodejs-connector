@@ -27,7 +27,11 @@ export function setupCredentials(test: Tap.Test): void {
   const creds = process.env.GOOGLE_APPLICATION_CREDENTIALS;
   process.env.GOOGLE_APPLICATION_CREDENTIALS = resolve(path, 'credentials');
   test.teardown(() => {
-    process.env.GOOGLE_APPLICATION_CREDENTIALS = creds;
+    if (creds === undefined) {
+      delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    } else {
+      process.env.GOOGLE_APPLICATION_CREDENTIALS = creds;
+    }
   });
 
   nock('https://oauth2.googleapis.com')

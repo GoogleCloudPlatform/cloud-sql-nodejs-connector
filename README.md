@@ -458,6 +458,86 @@ by child Node.js processes):
 export NODE_OPTIONS='--import=data:text/javascript,import%20tls%20from%20%22node:tls%22%3Btls.DEFAULT_ECDH_CURVE%3D%22X25519:prime256v1:secp384r1%22'
 ```
 
+### Built-in Client Metrics (BETA)
+
+The connector reports client-side connection metrics to [Cloud Monitoring][]
+under the `cloudsql.googleapis.com/client/connector/` prefix, using the
+`cloudsql.googleapis.com/InstanceClient` monitored resource. These metrics
+help you (and Cloud SQL) spot connectivity regressions, for example a rise in
+failed dial attempts or in dial latency. **They are enabled by default.**
+
+| Metric | Description |
+| --- | --- |
+| `open_connection_count` | Dial attempts, labelled with `status` and `connection_part` |
+| `connect_latencies` | Dial latency distribution (ms) |
+| `open_connections` | Currently open connections |
+| `closed_connection_count` | Closed connections |
+| `connection_durations` | Connection lifetime distribution (s) |
+
+Metrics are written to the **Cloud SQL instance's project** using the same
+identity the connector uses for the Cloud SQL Admin API. That identity needs
+the `roles/monitoring.metricWriter` role on that project. If you pass your own
+credentials via `auth` (`GoogleAuth` or `AuthClient`), they must also carry the
+`https://www.googleapis.com/auth/monitoring.write` (or `cloud-platform`) scope;
+credentials detected via Application Default Credentials are scoped
+automatically. Export is strictly fail-open: it never affects connectivity. If
+the identity lacks the role or the scope, the connector logs one warning per
+process explaining what to fix and retries with exponential backoff (up to once
+per hour); all further diagnostics are emitted via
+`NODE_DEBUG=cloud-sql-connector:telemetry`.
+
+In a non-default Cloud universe (a `universeDomain` other than `googleapis.com`)
+or when a custom non-default `sqlAdminAPIEndpoint` / `sqlDataEndpoint` is
+configured, built-in metrics are off by default. In a non-default Cloud
+universe, pass `enableBuiltInMetrics: true` to opt in.
+
+The export is billed to the caller's project (for a service account, the
+project it belongs to), which must have the Cloud Monitoring API enabled.
+Setting `GOOGLE_CLOUD_QUOTA_PROJECT` (or `clientOptions.quotaProjectId` on a
+custom `GoogleAuth`) changes the billed project, as it does for the Cloud SQL
+Admin API.
+
+Hermetic tests that construct a `Connector` against a mock Admin API should
+pass `enableBuiltInMetrics: false` so the test does not attempt to reach Cloud
+Monitoring.
+
+To turn built-in metrics off:
+
+```js
+const connector = new Connector({enableBuiltInMetrics: false});
+```
+
+Two optional labels can be set by the application:
+
+```js
+import {ComputePlatform, Connector} from '@google-cloud/cloud-sql-connector';
+
+const connector = new Connector({
+  applicationName: 'my-service', // application_name
+  computePlatform: ComputePlatform.CLOUD_RUN, // overrides auto-detection
+});
+```
+
+`applicationName` identifies your application and groups its metrics across all
+of its instances. It is only ever the value you set here and is left empty
+otherwise; the connector does not infer it from the environment (instances are
+already told apart by `client_uid`, and `compute_platform` is auto-detected).
+
+`computePlatform` accepts a `ComputePlatform` enum value or its
+case-insensitive string equivalent (validated by `parseComputePlatform`).
+
+Metrics are exported every 60 seconds and flushed when `await connector.closeAsync()`
+(or `await using connector = new Connector()`) is called, so short-lived
+processes should await `connector.closeAsync()` before exiting. In short-lived
+scripts where a firewall silently drops egress to `monitoring.googleapis.com`,
+pass `enableBuiltInMetrics: false` to avoid lingering gRPC connect attempts.
+
+These metrics are in **BETA**: label values are documented in the metric
+descriptors and pinned by tests, but the feature is subject to the Cloud SQL
+pre-GA terms.
+
+[Cloud Monitoring]: https://cloud.google.com/monitoring
+
 ## Using With `Google Auth Library: Node.js Client` Credentials
 
 One can use [`google-auth-library`](https://github.com/googleapis/google-auth-library-nodejs/) credentials

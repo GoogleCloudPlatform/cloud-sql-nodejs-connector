@@ -13,15 +13,26 @@
 // limitations under the License.
 
 import t from 'tap';
-import {GoogleAuth, AuthClient} from '../src/index';
+import {
+  GoogleAuth,
+  AuthClient,
+  ComputePlatform,
+  parseComputePlatform,
+} from '../src/index';
 
-t.test('should export GoogleAuth and AuthClient', t => {
+t.test('should export GoogleAuth, AuthClient, and ComputePlatform', t => {
   t.ok(GoogleAuth, 'GoogleAuth should be exported');
   t.ok(AuthClient, 'AuthClient should be exported');
   t.equal(
     typeof GoogleAuth,
     'function',
     'GoogleAuth should be a constructor function'
+  );
+  t.equal(ComputePlatform.GKE, 'gke', 'ComputePlatform.GKE should be exported');
+  t.equal(
+    parseComputePlatform('cloud_run'),
+    ComputePlatform.CLOUD_RUN,
+    'parseComputePlatform should parse valid platform'
   );
   t.end();
 });

@@ -82,7 +82,7 @@ t.test('Connector integration test', async t => {
     ),
   });
 
-  const connector = new Connector();
+  const connector = new Connector({enableBuiltInMetrics: false});
   const opts = await connector.getOptions({
     ipType: 'PUBLIC',
     authType: 'PASSWORD',
