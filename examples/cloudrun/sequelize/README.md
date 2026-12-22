@@ -81,7 +81,7 @@ Follow these steps to deploy the application to Cloud Run.
 4.  **Build the Docker image (replace `mysql2` with `pg` or `tedious` as needed):**
 
     ```bash
-    docker build -t REGION-docker.pkg.dev/PROJECT_ID/REPO_NAME/IMAGE_NAME mysql
+    docker build -t REGION-docker.pkg.dev/PROJECT_ID/REPO_NAME/IMAGE_NAME mysql2
     ```
 
 5.  **Push the Docker image to Artifact Registry:**
