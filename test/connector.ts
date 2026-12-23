@@ -1585,34 +1585,14 @@ t.test(
 );
 
 t.test('cooldownBackoff calculates expected backoff with jitter', async t => {
-  const base = 500; // 500ms
+  let jitter = 0;
+  t.capture(Math, 'random', () => jitter);
+  const backoffs = () =>
+    [1, 2, 3].map(attempt => cooldownBackoff(500, attempt));
 
-  // Attempt 1: exp in [0, 1) -> 500 * [1, 1.618) = [500, 809]
-  for (let i = 0; i < 20; i++) {
-    const b1 = cooldownBackoff(base, 1);
-    t.ok(
-      b1 >= 500 && b1 <= 809,
-      `attempt 1 backoff ${b1} should be in [500, 809]`
-    );
-  }
-
-  // Attempt 2: exp in [1, 2) -> 500 * [1.618, 2.618) = [809, 1309]
-  for (let i = 0; i < 20; i++) {
-    const b2 = cooldownBackoff(base, 2);
-    t.ok(
-      b2 >= 809 && b2 <= 1309,
-      `attempt 2 backoff ${b2} should be in [809, 1309]`
-    );
-  }
-
-  // Attempt 3: exp in [2, 3) -> 500 * [2.618, 4.236) = [1309, 2118]
-  for (let i = 0; i < 20; i++) {
-    const b3 = cooldownBackoff(base, 3);
-    t.ok(
-      b3 >= 1309 && b3 <= 2118,
-      `attempt 3 backoff ${b3} should be in [1309, 2118]`
-    );
-  }
+  t.same(backoffs(), [500, 809, 1308]);
+  jitter = 0.999999;
+  t.same(backoffs(), [808, 1308, 2117]);
 });
 
 t.test('Connector handles ResourceExhausted cooldown and reset', async t => {
